@@ -6,7 +6,8 @@ sealed interface FcmWakeUpValidation {
     data class ValidWakeUp(
         val type: String,
         val version: String,
-        val jobHintCount: Int?
+        val jobHintCount: Int?,
+        val isUrgentHint: Boolean = false
     ) : FcmWakeUpValidation
 
     data class Ignored(val reason: String) : FcmWakeUpValidation
@@ -36,10 +37,13 @@ object FcmWakeUpParser {
             return FcmWakeUpValidation.Ignored("Unsupported FCM payload version '${version ?: "<missing>"}'.")
         }
         val hintCount = data["pendingCount"]?.trim()?.toIntOrNull()?.takeIf { it >= 0 }
+        val urgentFlag = data["urgent"]?.trim()?.equals("true", ignoreCase = true) == true ||
+            data["priority"]?.trim()?.equals("high", ignoreCase = true) == true
         return FcmWakeUpValidation.ValidWakeUp(
             type = type,
             version = version,
-            jobHintCount = hintCount
+            jobHintCount = hintCount,
+            isUrgentHint = urgentFlag
         )
     }
 }

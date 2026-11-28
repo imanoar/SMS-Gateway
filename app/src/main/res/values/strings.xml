@@ -8,13 +8,17 @@
     <string name="nav_diagnostics">Diagnostics</string>
     <string name="nav_settings">Settings</string>
 
-    <!-- Notification Channel -->
+    <!-- Notification Channels -->
     <string name="notification_channel_gateway_name">Gateway Alerts</string>
     <string name="notification_channel_gateway_desc">Operational status and security alerts for the Tukri SMS Gateway.</string>
+    <string name="notification_channel_urgent_wake_name">Urgent SMS Gateway Wake-Ups</string>
+    <string name="notification_channel_urgent_wake_desc">Masked operational alerts posted when the backend sends a high-priority FCM wake-up during deep idle so Android preserves delivery priority.</string>
+    <string name="urgent_wake_notification_title">Tukri Gateway: Remote SMS Wake-Up</string>
+    <string name="urgent_wake_notification_body">Processing authorized remote SMS queue in background.</string>
 
     <!-- Dashboard -->
     <string name="dashboard_title">Gateway Console</string>
-    <string name="dashboard_subtitle">Tukri Central SMS Gateway v2.0.0</string>
+    <string name="dashboard_subtitle">Tukri Central SMS Gateway v2.0.3</string>
     <string name="action_enable_gateway">Enable Gateway</string>
     <string name="action_disable_gateway">Disable Gateway</string>
     <string name="action_emergency_stop">Emergency Stop</string>

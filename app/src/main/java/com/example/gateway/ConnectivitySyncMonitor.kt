@@ -10,14 +10,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Observes Android network connectivity transitions (offline -> validated online)
- * and notifies [GatewayCoordinator] to schedule coalesced recovery sync and pending event uploads.
+ * Observes Android network connectivity transitions (offline <-> validated online)
+ * and notifies [GatewayCoordinator] to update truthful connection state and schedule
+ * coalesced recovery sync + pending event uploads on restoration.
  * Debounced to prevent sync storms on flapping cellular connections.
  */
 class ConnectivitySyncMonitor(
     context: Context,
     private val diagnosticLogStore: DiagnosticLogStore,
     private val onNetworkRestored: () -> Unit,
+    private val onConnectivityChanged: (Boolean) -> Unit = {},
     private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
     private val connectivityManager =
@@ -29,28 +31,39 @@ class ConnectivitySyncMonitor(
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             val previouslyOffline = wasOffline.getAndSet(false)
+            onConnectivityChanged(true)
             if (previouslyOffline) {
                 triggerDebouncedRestore("Network connection became available")
             }
         }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-            val validated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            val hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            val validated = hasInternet &&
                 capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            if (validated && wasOffline.getAndSet(false)) {
-                triggerDebouncedRestore("Validated internet connectivity restored")
+            if (validated) {
+                val previouslyOffline = wasOffline.getAndSet(false)
+                onConnectivityChanged(true)
+                if (previouslyOffline) {
+                    triggerDebouncedRestore("Validated internet connectivity restored")
+                }
+            } else if (!hasInternet) {
+                wasOffline.set(true)
+                onConnectivityChanged(false)
             }
         }
 
         override fun onLost(network: Network) {
             val active = connectivityManager?.activeNetwork
             val caps = active?.let { connectivityManager.getNetworkCapabilities(it) }
-            val stillOnline = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            val stillOnline = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             if (!stillOnline) {
                 wasOffline.set(true)
+                onConnectivityChanged(false)
                 diagnosticLogStore.logService(
                     title = "Network Connectivity Lost",
-                    summary = "Device went offline. Background sync and event uploads will resume when connectivity returns.",
+                    summary = "Device lost validated internet connectivity. Background sync and event uploads will resume when connectivity returns.",
                     severity = DiagnosticSeverity.WARN
                 )
             }

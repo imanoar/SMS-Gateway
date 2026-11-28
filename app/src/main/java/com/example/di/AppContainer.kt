@@ -21,25 +21,33 @@ import com.example.telephony.AndroidDeviceTelemetryProvider
 import com.example.telephony.AndroidSmsDispatcher
 import com.example.telephony.SmsDispatcher
 import com.example.telephony.TelemetryProvider
+import java.io.File
 
 /**
- * Production V2 dependency container wired cleanly with zero mock backends or simulation dispatchers.
+ * Production V2.0.2 dependency container wired cleanly with zero mock backends or simulation dispatchers.
  */
 class AppContainer(context: Context) {
 
     private val appContext = context.applicationContext
 
-    val diagnosticLogStore: DiagnosticLogStore = DiagnosticLogStore()
+    var diagnosticLogStore: DiagnosticLogStore = DiagnosticLogStore(
+        storageFile = File(appContext.filesDir, "sanitized_diagnostics.json")
+    )
+        internal set
 
     val database: AppDatabase = AppDatabase.create(appContext)
     val messageRepository: MessageRepository = MessageRepository(database)
-    val preferencesRepository: AppPreferencesRepository = AppPreferencesRepository(appContext)
-    val credentialStorage: CredentialStorage = AndroidKeystoreCredentialStore(appContext)
+    var preferencesRepository: AppPreferencesRepository = AppPreferencesRepository(appContext)
+        internal set
 
-    val telemetryProvider: TelemetryProvider = AndroidDeviceTelemetryProvider(
+    var credentialStorage: CredentialStorage = AndroidKeystoreCredentialStore(appContext)
+        internal set
+
+    var telemetryProvider: TelemetryProvider = AndroidDeviceTelemetryProvider(
         context = appContext,
         diagnosticLogStore = diagnosticLogStore
     )
+        internal set
 
     val gatewayApi: GatewayApi = HttpGatewayApiClient(
         diagnosticLogStore = diagnosticLogStore
@@ -60,10 +68,11 @@ class AppContainer(context: Context) {
         diagnosticLogStore = diagnosticLogStore
     )
 
-    val workScheduler: BackgroundWorkScheduler = WorkManagerGatewayScheduler(
+    var workScheduler: BackgroundWorkScheduler = WorkManagerGatewayScheduler(
         context = appContext,
         diagnosticLogStore = diagnosticLogStore
     )
+        internal set
 
     val adminManualSmsDispatcher: AdminManualSmsDispatcher = AdminManualSmsDispatcher(
         messageRepository = messageRepository,
@@ -72,7 +81,7 @@ class AppContainer(context: Context) {
         diagnosticLogStore = diagnosticLogStore
     )
 
-    val gatewayCoordinator: GatewayCoordinator = GatewayCoordinator(
+    var gatewayCoordinator: GatewayCoordinator = GatewayCoordinator(
         messageRepository = messageRepository,
         preferencesRepository = preferencesRepository,
         credentialStorage = credentialStorage,
@@ -83,10 +92,12 @@ class AppContainer(context: Context) {
         workScheduler = workScheduler,
         diagnosticLogStore = diagnosticLogStore
     )
+        internal set
 
     val connectivitySyncMonitor: ConnectivitySyncMonitor = ConnectivitySyncMonitor(
         context = appContext,
         diagnosticLogStore = diagnosticLogStore,
-        onNetworkRestored = { gatewayCoordinator.onNetworkRestored() }
+        onNetworkRestored = { gatewayCoordinator.onNetworkRestored() },
+        onConnectivityChanged = { online -> gatewayCoordinator.onConnectivityStateChanged(online) }
     )
 }

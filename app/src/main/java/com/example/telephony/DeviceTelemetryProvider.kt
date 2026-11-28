@@ -2,7 +2,10 @@ package com.example.telephony
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.usage.UsageStatsManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -19,10 +22,12 @@ import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import com.example.diagnostics.DiagnosticLogStore
 import com.example.diagnostics.DiagnosticSeverity
+import com.example.domain.DeepIdleEnvironmentSnapshot
 import com.example.domain.DeviceTelemetry
 import com.example.domain.MobileDataState
 import com.example.domain.SignalStrengthInfo
 import com.example.domain.SimSlotInfo
+import com.example.push.GatewayNotificationHelper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -251,6 +256,41 @@ class AndroidDeviceTelemetryProvider(
 
         val powerManager = context.getSystemService(PowerManager::class.java)
         val batteryOptIgnored = powerManager?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+        val isDeviceIdleMode = try {
+            powerManager?.isDeviceIdleMode ?: false
+        } catch (_: Exception) {
+            false
+        }
+        val isPowerSaveMode = try {
+            powerManager?.isPowerSaveMode ?: false
+        } catch (_: Exception) {
+            false
+        }
+        val platformRestrictions = readPlatformRestrictions()
+        val (standbyBucket, standbyLabel) = readAppStandbyBucket()
+        val (isCharging, chargingSourceLabel) = readChargingStatus()
+        val notifReadiness = GatewayNotificationHelper.inspectReadiness(context)
+
+        val deepIdleSnapshot = DeepIdleEnvironmentSnapshot(
+            isDeviceIdleMode = isDeviceIdleMode,
+            isPowerSaveMode = isPowerSaveMode,
+            isIgnoringBatteryOptimizations = batteryOptIgnored,
+            isBackgroundRestricted = platformRestrictions.isBackgroundRestricted,
+            isDataSaverRestricting = platformRestrictions.isDataSaverRestricting,
+            appStandbyBucket = standbyBucket,
+            appStandbyBucketLabel = standbyLabel,
+            isCharging = isCharging,
+            chargingSourceLabel = chargingSourceLabel,
+            internetConnected = internetConnected,
+            networkValidated = hasValidatedNet,
+            networkType = networkType,
+            playServicesAvailable = platformRestrictions.playServicesAvailable,
+            playServicesVersionCode = platformRestrictions.playServicesVersionCode,
+            playServicesSupportsFid = platformRestrictions.playServicesSupportsFid,
+            notificationsEnabled = notifReadiness.notificationsEnabled,
+            urgentChannelEnabled = notifReadiness.channelEnabled,
+            urgentChannelImportance = notifReadiness.channelImportance
+        )
 
         val unstableWarning = buildNetworkUnstableWarning(
             airplaneModeOn = airplaneModeOn,
@@ -279,7 +319,75 @@ class AndroidDeviceTelemetryProvider(
             isRestrictedPermissionHintApplicable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !smsGranted,
             signalStrength = signalInfo,
             mobileDataState = dataState,
-            networkUnstableWarning = unstableWarning
+            networkUnstableWarning = unstableWarning,
+            platformRestrictions = platformRestrictions,
+            deepIdleSnapshot = deepIdleSnapshot
+        )
+    }
+
+    private fun readPlatformRestrictions(): com.example.domain.PlatformRestrictionReport {
+        val manufacturer = Build.MANUFACTURER?.takeIf { it.isNotBlank() } ?: "Unknown"
+        val brand = Build.BRAND?.takeIf { it.isNotBlank() } ?: manufacturer
+        val model = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Unknown"
+        val release = Build.VERSION.RELEASE?.takeIf { it.isNotBlank() } ?: "Unknown"
+        val combinedVendor = "$manufacturer $brand $model".lowercase()
+        val isXiaomi = combinedVendor.contains("xiaomi") ||
+            combinedVendor.contains("redmi") ||
+            combinedVendor.contains("poco")
+
+        val isBgRestricted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                val am = context.getSystemService(android.app.ActivityManager::class.java)
+                am?.isBackgroundRestricted ?: false
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            false
+        }
+
+        val isDataSaverRestricting = try {
+            val cm = context.getSystemService(ConnectivityManager::class.java)
+            cm?.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+        } catch (_: Exception) {
+            false
+        }
+
+        val playServicesVersion: Long? = try {
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(
+                    "com.google.android.gms",
+                    PackageManager.PackageInfoFlags.of(0)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo("com.google.android.gms", 0)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pkgInfo.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                pkgInfo.versionCode.toLong()
+            }
+        } catch (_: Exception) {
+            null
+        }
+        val playAvailable = playServicesVersion != null
+        val supportsFid = playServicesVersion != null &&
+            playServicesVersion >= com.example.domain.SafetyLimits.MIN_PLAY_SERVICES_VERSION_FOR_FID
+
+        return com.example.domain.PlatformRestrictionReport(
+            manufacturer = manufacturer,
+            brand = brand,
+            model = model,
+            androidRelease = release,
+            sdkInt = Build.VERSION.SDK_INT,
+            isXiaomiOrRedmi = isXiaomi,
+            isBackgroundRestricted = isBgRestricted,
+            isDataSaverRestricting = isDataSaverRestricting,
+            playServicesAvailable = playAvailable,
+            playServicesVersionCode = playServicesVersion,
+            playServicesSupportsFid = supportsFid
         )
     }
 
@@ -492,6 +600,58 @@ class AndroidDeviceTelemetryProvider(
         val bm = context.getSystemService(BatteryManager::class.java)
         val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
         return if (pct in 0..100) pct else 100
+    }
+
+    private fun readChargingStatus(): Pair<Boolean, String> {
+        return try {
+            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+            val bm = context.getSystemService(BatteryManager::class.java)
+            val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL ||
+                plugged != 0 ||
+                (bm?.isCharging == true)
+            val source = when {
+                (plugged and BatteryManager.BATTERY_PLUGGED_AC) != 0 -> "AC"
+                (plugged and BatteryManager.BATTERY_PLUGGED_USB) != 0 -> "USB"
+                (plugged and BatteryManager.BATTERY_PLUGGED_WIRELESS) != 0 -> "Wireless"
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    (plugged and BatteryManager.BATTERY_PLUGGED_DOCK) != 0 -> "Dock"
+                isCharging -> "Charging"
+                else -> "Unplugged"
+            }
+            isCharging to source
+        } catch (_: Exception) {
+            val bmCharging = try {
+                context.getSystemService(BatteryManager::class.java)?.isCharging == true
+            } catch (_: Exception) {
+                false
+            }
+            bmCharging to if (bmCharging) "Charging" else "Unplugged"
+        }
+    }
+
+    private fun readAppStandbyBucket(): Pair<Int?, String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return null to "PRE_API_28"
+        }
+        return try {
+            val usm = context.getSystemService(UsageStatsManager::class.java)
+            val bucket = usm?.appStandbyBucket ?: return null to "UNKNOWN"
+            val label = when (bucket) {
+                5 -> "EXEMPTED"
+                UsageStatsManager.STANDBY_BUCKET_ACTIVE -> "ACTIVE"
+                UsageStatsManager.STANDBY_BUCKET_WORKING_SET -> "WORKING_SET"
+                UsageStatsManager.STANDBY_BUCKET_FREQUENT -> "FREQUENT"
+                UsageStatsManager.STANDBY_BUCKET_RARE -> "RARE"
+                45 -> "RESTRICTED"
+                else -> "BUCKET_$bucket"
+            }
+            bucket to label
+        } catch (_: Exception) {
+            null to "UNAVAILABLE"
+        }
     }
 
     companion object {

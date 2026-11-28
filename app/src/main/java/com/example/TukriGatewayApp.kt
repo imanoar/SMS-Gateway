@@ -17,6 +17,7 @@ class TukriGatewayApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        com.example.push.GatewayNotificationHelper.ensureChannelsCreated(this)
         container = AppContainer(this)
         container.telemetryProvider.startMonitoring()
         container.connectivitySyncMonitor.start()
@@ -26,7 +27,7 @@ class TukriGatewayApp : Application() {
         )
         appScope.launch {
             container.pushRegistrationManager.initializeFirebaseAndEnsureRegistration()
-            container.gatewayCoordinator.restorePersistentStateOnStartup()
+            container.gatewayCoordinator.ensureStartupRestored()
         }
     }
 }

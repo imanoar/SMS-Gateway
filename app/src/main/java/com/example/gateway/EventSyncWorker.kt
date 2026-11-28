@@ -26,10 +26,14 @@ class EventSyncWorker(
         val app = applicationContext as? TukriGatewayApp ?: return Result.failure()
         val coordinator = app.container.gatewayCoordinator
         val diagnostics = app.container.diagnosticLogStore
+        val shortId = id.toString().take(8)
+        val attempt = runAttemptCount + 1
+
+        coordinator.ensureStartupRestored()
 
         diagnostics.logService(
-            title = "BACKGROUND_WORK_STARTED",
-            summary = "EventSyncWorker uploading pending remote SMS events (attempt ${runAttemptCount + 1})."
+            title = "WORK_STARTED",
+            summary = "EventSyncWorker started (id=$shortId, state=RUNNING, attempt=$attempt) uploading pending remote SMS events."
         )
 
         coordinator.runCrashAndTimeoutRecovery()
@@ -52,8 +56,8 @@ class EventSyncWorker(
             Result.success()
         } else {
             diagnostics.logService(
-                title = "EventSyncWorker Deferred",
-                summary = "Uploaded $uploaded; $retryableRemaining retryable event(s) still pending. Retrying with backoff.",
+                title = "WORK_BLOCKED_OR_DELAYED",
+                summary = "EventSyncWorker id=$shortId attempt=$attempt deferred: uploaded $uploaded; $retryableRemaining retryable event(s) pending.",
                 severity = DiagnosticSeverity.WARN
             )
             Result.retry()
@@ -74,7 +78,7 @@ class EventSyncWorker(
             try {
                 WorkManager.getInstance(context).enqueueUniqueWork(
                     UNIQUE_WORK_NAME,
-                    ExistingWorkPolicy.KEEP,
+                    ExistingWorkPolicy.REPLACE,
                     request
                 )
             } catch (_: Exception) {

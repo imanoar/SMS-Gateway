@@ -545,19 +545,43 @@ class TestWorkScheduler : BackgroundWorkScheduler {
     val immediateReasons = mutableListOf<SyncReason>()
     val continuationReasons = mutableListOf<SyncReason>()
     val periodicIntervals = mutableListOf<Int>()
+    val periodicForceUpdates = mutableListOf<Boolean>()
     var cancelCount: Int = 0
     var eventSyncCount: Int = 0
+    var failNextEnqueue: Boolean = false
+    var statusSnapshot: com.example.gateway.WorkManagerStatusSnapshot = com.example.gateway.WorkManagerStatusSnapshot()
 
-    override fun enqueueImmediateSync(reason: SyncReason, replaceExisting: Boolean) {
+    override fun enqueueImmediateSync(reason: SyncReason, replaceExisting: Boolean): com.example.gateway.WorkEnqueueResult {
         immediateReasons.add(reason)
+        if (failNextEnqueue) {
+            failNextEnqueue = false
+            return com.example.gateway.WorkEnqueueResult(
+                succeeded = false,
+                workId = "failed-${immediateReasons.size}",
+                policy = "FAILED",
+                blockedOrDelayed = true,
+                errorDetail = "Simulated enqueue failure"
+            )
+        }
+        return com.example.gateway.WorkEnqueueResult(
+            succeeded = true,
+            workId = "imm-${immediateReasons.size}-${reason.wireValue}",
+            policy = if (replaceExisting) "REPLACE" else "KEEP"
+        )
     }
 
-    override fun enqueueContinuationSync(reason: SyncReason) {
+    override fun enqueueContinuationSync(reason: SyncReason): com.example.gateway.WorkEnqueueResult {
         continuationReasons.add(reason)
+        return com.example.gateway.WorkEnqueueResult(
+            succeeded = true,
+            workId = "cont-${continuationReasons.size}-${reason.wireValue}",
+            policy = "APPEND_OR_REPLACE"
+        )
     }
 
-    override fun schedulePeriodicRecovery(intervalSeconds: Int) {
+    override fun schedulePeriodicRecovery(intervalSeconds: Int, forceUpdate: Boolean) {
         periodicIntervals.add(intervalSeconds)
+        periodicForceUpdates.add(forceUpdate)
     }
 
     override fun cancelAllGatewayWork() {
@@ -567,4 +591,6 @@ class TestWorkScheduler : BackgroundWorkScheduler {
     override fun enqueueEventSync() {
         eventSyncCount++
     }
+
+    override fun inspectWorkStatus(): com.example.gateway.WorkManagerStatusSnapshot = statusSnapshot
 }

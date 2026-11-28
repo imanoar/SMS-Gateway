@@ -1,84 +1,79 @@
-# Tukri SMS Gateway V2.0.1 — Background Architecture & Android 15/16 Audit
+# Tukri SMS Gateway V2.0.3 — Deep-Idle Diagnosis, Background Architecture & Foreground Service Audit
 
-## 1. Event-Driven Architecture (Zero Idle Polling / Zero Indefinite FGS)
+## 1. Evidence-Based Diagnosis of Redmi Note 14 Prolonged Deep-Idle Failure
 
-Tukri SMS Gateway V2.0.1 replaces v1.1.1's indefinite `dataSync` foreground service and 10-second polling loop with a durable, event-driven FCM + WorkManager architecture compliant with Android 14/15/16 background execution rules:
+### Observed Symptom
+On the physical Redmi Note 14 (HyperOS), Tukri SMS Gateway V2.0.2 reliably dispatches real SMS while the app is closed and the screen was **recently** turned off. However, after prolonged screen-off inactivity, remote SMS jobs (from both client-key cURL requests and Web Dashboard Playground) **expire without delivery** until the operator reopens the app or taps **Sync Now**.
+
+### Root Causes Identified (Platform + Code Audit)
+
+| Layer | Confirmed Root Cause | Impact During Prolonged Screen-Off Idle |
+|---|---|---|
+| **1. Android Deep Doze + Normal-Priority FCM** *(Primary Platform Cause)* | V2.0.2 relied exclusively on **normal-priority** data-only FCM (`android.priority = "NORMAL"`) plus 15-minute WorkManager recovery. Per official Android Doze & Firebase Cloud Messaging documentation, **normal-priority FCM messages are intentionally deferred during Deep Doze** until the next Doze maintenance window, and **WorkManager jobs (including periodic 15m recovery and standard expedited work without a high-priority FCM wake exemption) are deferred in Deep Doze**. | Recently turned-off screen = device is still in Light Idle / Awake → normal FCM & WorkManager fire immediately. After prolonged unplugged idle → Deep Doze stretches maintenance windows to 30m → 60m → 120m+ → short-TTL SMS jobs (e.g., 5–10m) expire before Android delivers the wake-up or wakes WorkManager. |
+| **2. Xiaomi / Redmi HyperOS Background & Battery Management** | HyperOS enforces OEM-specific process sleep, Autostart gating, and MIUI/HyperOS Battery Saver independently of standard AOSP battery optimization. Android APIs cannot query HyperOS Autostart directly. | Even if AOSP battery optimization is partially relaxed, HyperOS can restrict background process launch or suppress normal-priority background network sockets when unplugged. |
+| **3. Missing `onDeletedMessages()` Handler (Fixed in V2.0.3)** | `TukriFirebaseMessagingService` did not override `onDeletedMessages()`. When FCM drops or collapses pending messages during prolonged idle/offline periods, Android invokes `onDeletedMessages()` rather than `onMessageReceived()`. | Dropped/collapsed FCM wake-ups during long idle were missed instead of triggering immediate durable recovery sync. |
+| **4. Missing Deep-Idle & FCM Priority Telemetry (Fixed in V2.0.3)** | V2.0.2 did not record `PowerManager.isDeviceIdleMode`, `isPowerSaveMode`, `UsageStatsManager.getAppStandbyBucket()`, `BatteryManager` charging state, `NET_CAPABILITY_VALIDATED` separately from `NET_CAPABILITY_INTERNET`, `RemoteMessage.originalPriority` vs `priority`, or WorkManager enqueue-to-start latency (`delayMs`) and `expeditedRequested`. | Operators could not tell from Diagnostics whether a failure happened in backend/FCM transport, FCM deprioritization (`HIGH → NORMAL`), Doze deferral before `WORK_STARTED`, or unvalidated Doze network sockets. |
+| **5. Missing Compliant Urgent Notification Channel (Fixed in V2.0.3)** | High-priority FCM (`android.priority = "HIGH"`) wakes devices from Doze and grants a brief expedited WorkManager exemption, **only if** the app posts a visible notification; otherwise Google Play Services automatically deprioritizes future high-priority messages to `NORMAL` over a 7-day rolling window. V2.0.2 had no dedicated urgent wake channel or masked alert helper. | Switching the backend to high-priority FCM without posting a masked user-visible alert would cause silent FCM deprioritization after a few days. |
+
+---
+
+## 2. V2.0.3 Event-Driven Deep-Idle Hardened Architecture
 
 ```text
 Cloudflare Backend (sms.tukri.bd)
        │
-       │  1. Data-only FCM v1 wake-up to FID (type="sms_jobs_available", version="2")
+       │  1. Data-only FCM v1 wake-up to FID
+       │     (type="sms_jobs_available", version="2", recommended android.priority="HIGH", urgent="true")
        ▼
-TukriFirebaseMessagingService (onMessageReceived — synchronous runBlocking handoff)
+TukriFirebaseMessagingService (synchronous runBlocking(Dispatchers.IO))
        │
-       │  2. Persist durable pendingWakeUpSync=true in DataStore + enqueue unique WorkManager job
+       │  2. Inspect originalPriority vs deliveredPriority (detect FCM deprioritization!)
+       │  3. Capture sanitized DeepIdleEnvironmentSnapshot (Doze, PowerSave, StandbyBucket, Charging, NetValidated)
+       │  4. If HIGH/urgent & Urgent Alerts ON: post masked operator alert on channel `tukri_urgent_gateway_wake`
+       │     (zero phone numbers/OTPs/SMS text, 30s cooldown, single ID 2003 — BEFORE any network call!)
+       │  5. Persist durable pendingWakeUpSync=true + timestamp (WAKE_PERSISTED)
+       │  6. Enqueue API 31+ expedited GatewaySyncWorker (NetworkType.CONNECTED, chain recovery)
+       │  7. Also handle onDeletedMessages() -> durable WAKE_PERSISTED + immediate recovery sync
        ▼
-GatewaySyncWorker  ◀─── Periodic 15m Recovery Worker (recoveryIntervalSeconds)
-       │           ◀─── ConnectivitySyncMonitor (network restored)
+GatewaySyncWorker  ◀─── Periodic 15m Recovery Worker (KEEP on cold-start restore)
+       │           ◀─── ConnectivitySyncMonitor (validated internet loss/restore)
        │           ◀─── GatewayBootReceiver (BOOT_COMPLETED / MY_PACKAGE_REPLACED / USER_UNLOCKED)
-       │           ◀─── Continuation Worker (APPEND_OR_REPLACE when mid-run wake-up or drain cap hit)
-       │           ◀─── Operator "Sync Now" / Gateway Enable toggle
+       │           ◀─── Continuation Worker (APPEND_OR_REPLACE when running or drain cap hit)
+       │           ◀─── Operator "Sync Now" / Gateway Enable / Deduplicated Dashboard Recovery
        │
-       │  3. POST /api/v1/devices/sync (reason: push | recovery | network | operator | drain)
-       │  4. Resolve Primary SIM or Authorized Backup SIM (pre-/begin)
-       │  5. POST /api/v1/devices/jobs/{jobId}/begin (sole recipient authority)
+       │  8. Log WORK_STARTED with enqueue-to-start latency (delayMs), expeditedRequested & DeepIdleSnapshot
+       │  9. ensureStartupRestored() -> POST /api/v1/devices/sync -> clear pendingWakeUpSync ONLY on success
+       │ 10. Resolve Primary / Authorized Backup SIM -> POST /api/v1/devices/jobs/{jobId}/begin (sole authority)
        ▼
-AndroidSmsDispatcher (Native SmsManager — preserved untouched from v1.1.1)
-       │
-       │  6. Carrier Sent & Delivery PendingIntents
+AndroidSmsDispatcher (Native SmsManager — preserved untouched)
        ▼
-SmsCallbackReceiver (preserved from v1.1.1 + sanitized telemetry hooks)
-       │
-       │  7. Room durable state update + PendingJobEventEntity outbox
-       ▼
-EventSyncWorker ──▶ POST /api/v1/devices/jobs/{jobId}/events (idempotent eventId)
+SmsCallbackReceiver (preserved) ──▶ Room Outbox ──▶ EventSyncWorker ──▶ POST /api/v1/devices/jobs/{jobId}/events
 ```
 
 ---
 
-## 2. V2.0.1 Durability & Race-Free Guarantees
+## 3. Evaluation of Foreground Service (FGS) Alternatives (Android 14 / 15 / 16 & Play Policy)
 
-### 2.1 Durable Pending Wake-Up Persistence (Process-Death & Worker-Finish Race Protection)
-- In `TukriFirebaseMessagingService.onMessageReceived`, valid wake-ups execute synchronously (`runBlocking` on FCM's dedicated worker thread) so `GatewayCoordinator.onFcmWakeUpReceived()` finishes **before** `onMessageReceived` returns.
-- `onFcmWakeUpReceived()` persists `pendingWakeUpSync = true` and `pendingWakeUpReason` into DataStore **before** calling `GatewayWorkScheduler.enqueuePushSync(...)`.
-- If a wake-up arrives while a sync cycle is releasing its lock, `GatewayCoordinator` re-checks `pendingWakeUpRequested` and durable `pendingWakeUpSync` immediately after unlocking and signals `SyncCycleOutcome.Completed(needsContinuation = true)`.
-- If the OS kills the process before `GatewaySyncWorker` starts, `restorePersistentStateOnStartup()` detects persisted `pendingWakeUpSync == true` on next startup/boot and immediately enqueues recovery sync.
+An alternative architecture for dedicated gateway phones is running a persistent Foreground Service. Based on official Android 14/15/16 Foreground Service documentation and Google Play policies, **we intentionally do NOT add a persistent Foreground Service in V2.0.3**:
 
-### 2.2 Bounded Queue Draining & Continuation Chaining
-- When `/sync` returns a job with `moreEligible == true`, `GatewayCoordinator` loops with `reason = "drain"` up to `SafetyLimits.MAX_DRAIN_ITERATIONS_PER_CYCLE` (`10` jobs per worker invocation) so no single worker holds resources indefinitely.
-- When the cap is reached with `moreEligible == true` (or a mid-run wake-up arrived), `GatewaySyncWorker` chains `GatewayWorkScheduler.enqueueContinuationSync(...)` using `ExistingWorkPolicy.APPEND_OR_REPLACE` so pending queue items drain promptly without race drops.
+| FGS Type | Android 14/15/16 Platform Behavior | Play Policy & Deep-Idle Verdict |
+|---|---|---|
+| `dataSync` | Hard **6-hour total runtime limit per 24-hour window** on Android 15+ (`onTimeout()` forces stop or triggers `RemoteServiceException` crash). **Blocked from starting from `BOOT_COMPLETED`** on Android 15+. | **Rejected.** Cannot run 24/7, crashes after 6 hours on Android 15+, and violates Play guidelines for idle listeners. |
+| `remoteMessaging` | Strictly scoped by Android & Play to **transferring user-initiated text messages across devices** (e.g., phone-to-watch continuity) so the user can continue a messaging task. | **Rejected.** Misusing `remoteMessaging` for an idle automated SMS gateway violates Play Console FGS type declarations and does not reliably bypass HyperOS kills on its own. |
+| `shortService` | Hard **3-minute maximum timeout**; cannot be `START_STICKY`; causes an **ANR** if not stopped promptly. | **Rejected for continuous operation.** WorkManager API 31+ expedited jobs already handle short urgent bursts without FGS overhead. |
+| `specialUse` | Requires explicit Play Console manual justification (`PROPERTY_SPECIAL_USE_FGS_SUBTYPE`), permanently displays an ongoing notification, **still does not defeat Deep Doze network blocking without charging or battery exemption**, and can still be killed by HyperOS if Autostart/Battery Saver are misconfigured. | **Not implemented.** High Play compliance friction, permanent notification clutter, and continuous battery/CPU drain without solving OEM/network root causes better than charging + coordinated high-priority FCM. |
 
-### 2.3 Persistent Enablement (`gatewayEnabled`)
-- Stored in DataStore (`AppPreferencesRepository.gatewayEnabled`); defaults to `false` on fresh install and on upgrade from v1.1.1.
-- Once explicitly enabled by the administrator, background processing survives screen lock, app minimization, swipe from Recents, process death, app updates, and post-reboot device unlock.
-- Immediately set to `false` on operator disable, Emergency Stop, or HTTP `401 REVOKED_DEVICE_TOKEN`.
-
-### 2.4 Crash, Callback-Loss, Outbox & Audited HTTP 409 Handling
-- **Duplicate Send Protection:** Room's `sms_records` enforces uniqueness on `remoteAttemptId` (`CLAIMED → AUTHORIZING → SUBMITTING → SENT → DELIVERED / FAILED / UNKNOWN`). A committed attempt is never re-dispatched by `SmsManager`.
-- **Bounded 90s `SUBMITTING` Timeout:** `MessageRepository.resolveTimedOutSubmissions(90_000L)` resolves silent modem callback drops to `UNKNOWN` (`CALLBACK_TIMEOUT`) and enqueues an outbox event without resending.
-- **Audited HTTP `409 Conflict` Handling:**
-  - Known obsolete/duplicate codes (`DUPLICATE_EVENT`, `OBSOLETE_EVENT`, `ALREADY_REPORTED`, `EVENT_ALREADY_RECORDED`, `JOB_ALREADY_CLOSED`, `ATTEMPT_ALREADY_CLOSED`, `ATTEMPT_EXPIRED`) cleanly close the outbox row.
-  - Unexpected `409` conflicts (e.g., `OWNERSHIP_CONFLICT`, `INVALID_STATE_TRANSITION`) are **preserved** on the outbox row (`HTTP 409 (<CODE>): ...`), logged as errors in Diagnostics, appended to the message timeline (guarded against missing parent records), and surfaced on Dashboard. `EventSyncWorker` returns `Result.success()` when only unexpected `409` rows remain so WorkManager never spin-loops.
-
-### 2.5 Authorized Backup SIM Failover
-- Primary SIM is always preferred when active and ready.
-- If the administrator explicitly authorizes a **Backup SIM** on the SIMs screen and the Primary SIM becomes unavailable, `JobClaimService` resolves the Authorized Backup SIM **before** `/begin` and reports its `simSlot`. Unauthorized SIMs are never silently used.
+### Recommended Production Architecture for Dedicated Gateway Handsets
+1. **Continuous AC/USB External Power:** On Android, a plugged-in charging device **does not enter Deep Doze**. Keeping a dedicated SMS gateway handset connected to continuous power is the single highest-reliability measure with zero policy risk.
+2. **Coordinated High-Priority Data-Only FCM + Masked Urgent Operator Alert:** When the backend sends `android.priority = "HIGH"` data-only wake-ups (even if briefly unplugged), Android wakes the app from Doze, grants expedited WorkManager execution, and V2.0.3's masked operator alert satisfies Firebase's visible-notification rule so FCM does not deprioritize future wake-ups.
+3. **Battery Optimization Exemption + HyperOS Manual Hardening:** Setting Battery Optimization to **Unrestricted** (via `ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS`, avoiding Play-restricted `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) plus manual HyperOS Autostart + Battery Saver "No restrictions".
+4. **15-Minute WorkManager Recovery + `onDeletedMessages()` + `ConnectivitySyncMonitor`:** Multi-layered catch-up when temporary network loss or FCM collapse occurs.
 
 ---
 
-## 3. Operational Observability (15 Indicators & Sanitized Events)
+## 4. Battery, Network & Cloudflare Backend Impact
 
-- **Dashboard tracks 15 distinct operational indicators:** `firebaseConfigLoaded`, `firebaseInitialized`, `fcmRegistered`, `backendRegistered`, `isConnected`, `gatewayEnabled`, `periodicRecoveryScheduled`, `lastWakeUp`, `lastPushSync`, `lastRecoverySync`, `lastJobClaim`, `lastSmsSubmitted`, `lastDeliveryCallback`, `pendingUploads`, and `lastError`.
-- **Sanitized Diagnostics emit exact lifecycle events:** `FIREBASE_INITIALIZED`, `FCM_REGISTRATION_STARTED`, `FCM_REGISTRATION_SUCCEEDED`, `FCM_REGISTRATION_FAILED`, `BACKEND_PUSH_REGISTRATION_SUCCEEDED`, `FCM_WAKE_RECEIVED`, `BACKGROUND_WORK_ENQUEUED`, `BACKGROUND_WORK_STARTED`, `JOB_CLAIMED`, `DISPATCH_AUTHORIZED`, `SMS_SENT`, `SMS_DELIVERED`, and `EVENT_UPLOAD_SUCCEEDED`. All bearer tokens, pairing codes, raw FIDs, phone numbers, and SMS bodies are masked by `DiagnosticMasker`.
-
----
-
-## 4. Android 15 / 16 Foreground Service Compliance & Honest Platform Limits
-
-- `FOREGROUND_SERVICE` and `FOREGROUND_SERVICE_DATA_SYNC` permissions remain removed from `AndroidManifest.xml`, and `GatewayForegroundService` does not exist in V2.0.1.
-- **OS & Hardware Boundaries (Non-Bypassable):**
-  1. **Device Powered Off:** Jobs remain queued on Cloudflare until boot + first unlock.
-  2. **Direct Boot (Before First Unlock):** Credential-encrypted storage (Keystore, Room, DataStore) unlocks after the first PIN/pattern entry (`ACTION_USER_UNLOCKED`), triggering `GatewayBootReceiver`.
-  3. **Explicit "Force Stop" in Android Settings:** Blocks FCM broadcasts, WorkManager, and boot receivers until the user manually launches the app again.
-  4. **OEM Battery Managers:** Require Battery = **Unrestricted** and **Autostart = ON** (see `docs/DEDICATED_DEVICE_SETUP.md`).
-  5. **Google Play Services Version:** Modern FID-based FCM registration requires Google Play Services `>= 261200000` on the physical handset.
+- **Zero continuous idle polling:** Idle Cloudflare Worker requests remain **zero** between FCM wake-ups and 15-minute WorkManager recovery cycles.
+- **Zero continuous diagnostic telemetry uploads:** `DeepIdleEnvironmentSnapshot` is captured only at local lifecycle transitions (`FCM_WAKE_RECEIVED`, `FCM_MESSAGES_DELETED`, `WORK_STARTED`, `BACKEND_SYNC_STARTED`, `BACKEND_SYNC_FAILED`, or manual operator snapshot) and persisted strictly to the local sanitized JSON ring buffer (`filesDir/sanitized_diagnostics.json`).
+- **Battery impact:** Negligible on continuous AC/USB power; when unplugged, event-driven wake-ups avoid wake-lock loops and background polling drain.
+- **Safety preservation:** Uncertain telecom outcomes remain `UNKNOWN` (never auto-resent); duplicate-attempt guards, `/begin` sole recipient authority, and offline outbox durability remain intact.

@@ -129,18 +129,51 @@ data class PushRegistrationHealth(
         get() = firebaseConfigLoaded && firebaseInitialized
 }
 
+enum class BackendConnectionState(
+    val shortBadge: String,
+    val label: String
+) {
+    CONNECTED_RECENTLY_SYNCED("CONNECTED", "Connected • Recently Synced"),
+    READY_AWAITING_WAKEUP("READY", "Ready • Awaiting Wake-up"),
+    SYNCING("SYNCING", "Syncing…"),
+    STALE_SYNC_OVERDUE("SYNC OVERDUE", "Stale • Sync Overdue"),
+    NO_NETWORK("NO NETWORK", "No Network"),
+    BACKEND_UNREACHABLE("UNREACHABLE", "Backend Unreachable"),
+    AUTHENTICATION_FAILED("AUTH FAILED", "Authentication Failed"),
+    DISABLED("DISABLED", "Disabled"),
+    UNPAIRED("UNPAIRED", "Unpaired")
+}
+
 data class BackgroundWorkerHealth(
     val periodicRecoveryScheduled: Boolean = false,
     val recoveryIntervalSeconds: Int = SafetyLimits.DEFAULT_RECOVERY_INTERVAL_SECONDS,
     val isSyncRunning: Boolean = false,
     val lastSyncReason: SyncReason? = null,
+    val lastSyncReady: Boolean? = null,
     val lastSyncEpochMs: Long? = null,
     val lastPushSyncEpochMs: Long? = null,
     val lastRecoverySyncEpochMs: Long? = null,
     val lastJobClaimEpochMs: Long? = null,
     val lastSmsSubmittedEpochMs: Long? = null,
     val lastDeliveryCallbackEpochMs: Long? = null,
-    val lastWorkSummary: String = "Idle"
+    val lastWakePersistedEpochMs: Long? = null,
+    val lastWorkEnqueuedEpochMs: Long? = null,
+    val lastWorkStartedEpochMs: Long? = null,
+    val lastWorkBlockedOrDelayedEpochMs: Long? = null,
+    val lastBackendSyncStartedEpochMs: Long? = null,
+    val lastBackendSyncFailedEpochMs: Long? = null,
+    val lastEventUploadSucceededEpochMs: Long? = null,
+    val lastWorkId: String? = null,
+    val lastWorkState: String? = null,
+    val lastWorkRunAttempt: Int? = null,
+    val liveUniqueSyncWorkState: String? = null,
+    val livePeriodicRecoveryWorkState: String? = null,
+    val lastWorkSummary: String = "Idle",
+    val lastFcmOriginalPriority: String? = null,
+    val lastFcmDeliveredPriority: String? = null,
+    val lastFcmDeprioritized: Boolean = false,
+    val lastWorkExpeditedRequested: Boolean? = null,
+    val lastDeletedMessagesEpochMs: Long? = null
 )
 
 enum class GatewayErrorCode(val wireCode: String, val defaultMessage: String) {
@@ -220,6 +253,57 @@ data class SignalStrengthInfo(
     val forSimLabel: String? = null
 )
 
+data class PlatformRestrictionReport(
+    val manufacturer: String = "Unknown",
+    val brand: String = "Unknown",
+    val model: String = "Unknown",
+    val androidRelease: String = "Unknown",
+    val sdkInt: Int = 0,
+    val isXiaomiOrRedmi: Boolean = false,
+    val isBackgroundRestricted: Boolean = false,
+    val isDataSaverRestricting: Boolean = false,
+    val playServicesAvailable: Boolean = true,
+    val playServicesVersionCode: Long? = null,
+    val playServicesSupportsFid: Boolean = true
+) {
+    val deviceSummary: String
+        get() = "$manufacturer $model (Android $androidRelease, API $sdkInt)"
+}
+
+data class DeepIdleEnvironmentSnapshot(
+    val isDeviceIdleMode: Boolean = false,
+    val isPowerSaveMode: Boolean = false,
+    val isIgnoringBatteryOptimizations: Boolean = false,
+    val isBackgroundRestricted: Boolean = false,
+    val isDataSaverRestricting: Boolean = false,
+    val appStandbyBucket: Int? = null,
+    val appStandbyBucketLabel: String = "UNKNOWN",
+    val isCharging: Boolean = false,
+    val chargingSourceLabel: String = "Unplugged",
+    val internetConnected: Boolean = false,
+    val networkValidated: Boolean = false,
+    val networkType: String = "none",
+    val playServicesAvailable: Boolean = true,
+    val playServicesVersionCode: Long? = null,
+    val playServicesSupportsFid: Boolean = true,
+    val notificationsEnabled: Boolean = false,
+    val urgentChannelEnabled: Boolean = false,
+    val urgentChannelImportance: Int? = null
+) {
+    /**
+     * Produces a concise, strictly sanitized key=value operational line for local
+     * persisted diagnostics. Contains zero customer data, phone numbers, SMS content, or tokens.
+     */
+    fun toSanitizedDiagnosticSummary(): String =
+        "doze=$isDeviceIdleMode powerSave=$isPowerSaveMode battOptIgnored=$isIgnoringBatteryOptimizations " +
+            "bgRestricted=$isBackgroundRestricted dataSaver=$isDataSaverRestricting " +
+            "standby=$appStandbyBucketLabel(${appStandbyBucket ?: -1}) " +
+            "charging=$isCharging($chargingSourceLabel) " +
+            "net=$networkType(conn=$internetConnected,validated=$networkValidated) " +
+            "playFid=$playServicesSupportsFid(${playServicesVersionCode ?: -1}) " +
+            "notif=$notificationsEnabled(urgentCh=$urgentChannelEnabled,imp=${urgentChannelImportance ?: -1})"
+}
+
 data class DeviceTelemetry(
     val hasTelephonyHardware: Boolean,
     val isLikelyEmulator: Boolean,
@@ -237,7 +321,9 @@ data class DeviceTelemetry(
     val isRestrictedPermissionHintApplicable: Boolean,
     val signalStrength: SignalStrengthInfo = SignalStrengthInfo(),
     val mobileDataState: MobileDataState = MobileDataState.UNAVAILABLE,
-    val networkUnstableWarning: String? = null
+    val networkUnstableWarning: String? = null,
+    val platformRestrictions: PlatformRestrictionReport = PlatformRestrictionReport(),
+    val deepIdleSnapshot: DeepIdleEnvironmentSnapshot = DeepIdleEnvironmentSnapshot()
 )
 
 data class BackendRuntimeConfig(
@@ -255,11 +341,14 @@ data class GatewaySessionStatus(
     val gatewayEnabled: Boolean = false,
     val isSyncing: Boolean = false,
     val isConnected: Boolean = false,
+    val connectionState: BackendConnectionState = BackendConnectionState.UNPAIRED,
+    val connectionStateDetail: String = "Device is not paired with a Tukri backend.",
     val isPaired: Boolean = false,
     val deviceId: String? = null,
     val tokenRevoked: Boolean = false,
     val activeJobId: String? = null,
     val lastSyncEpochMs: Long? = null,
+    val lastConnectionFailureEpochMs: Long? = null,
     val lastErrorCode: String? = null,
     val lastErrorMessage: String? = null,
     val backendConfig: BackendRuntimeConfig = BackendRuntimeConfig(),
@@ -276,6 +365,7 @@ object SafetyLimits {
     const val MAX_BACKEND_CONFIG_STALENESS_MS = 180_000L // 3 minutes for immediate sync -> begin window
     const val SUBMISSION_CALLBACK_TIMEOUT_MS = 90_000L // Bounded native sent-callback timeout -> UNKNOWN
     const val DELIVERY_REPORT_TIMEOUT_MS = 60_000L
+    const val MIN_PLAY_SERVICES_VERSION_FOR_FID = 261_200_000L
     const val EXPECTED_SERVICE_NAME = "tukri-sms-engine"
     const val EXPECTED_API_VERSION = "1"
     const val EXPECTED_FIREBASE_PROJECT_ID = "tukri-sms-gateway"
@@ -283,6 +373,6 @@ object SafetyLimits {
     const val EXPECTED_ANDROID_PACKAGE = "bd.tukri.smsgateway.prototype"
     const val SUPPORTED_FCM_WAKEUP_TYPE = "sms_jobs_available"
     const val SUPPORTED_FCM_WAKEUP_VERSION = "2"
-    const val APP_VERSION = "2.0.1"
-    const val APP_VERSION_CODE = 5
+    const val APP_VERSION = "2.0.3"
+    const val APP_VERSION_CODE = 7
 }

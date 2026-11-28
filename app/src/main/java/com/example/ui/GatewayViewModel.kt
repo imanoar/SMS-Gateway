@@ -26,6 +26,7 @@ import com.example.gateway.AdminManualDispatchOutcome
 import com.example.gateway.AdminManualValidationException
 import com.example.push.PushSyncOutcome
 import com.example.security.PairedCredentials
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -95,9 +96,18 @@ class GatewayViewModel(private val container: AppContainer) : ViewModel() {
     private val _gatewayFeedback = MutableStateFlow(GatewayActionFeedback())
     val gatewayFeedback: StateFlow<GatewayActionFeedback> = _gatewayFeedback.asStateFlow()
 
+    fun onDashboardOpened() {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.gatewayCoordinator.refreshDashboardReadinessIfJustified()
+        }
+    }
+
     fun refreshTelemetry() {
         container.telemetryProvider.refresh()
         container.telemetryProvider.startMonitoring()
+        viewModelScope.launch(Dispatchers.IO) {
+            container.gatewayCoordinator.recomputeConnectionStateFromPersistence()
+        }
     }
 
     fun syncMonitoredSubscription(subscriptionId: Int?) {
@@ -247,14 +257,14 @@ class GatewayViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun pairDevice(baseUrl: String, deviceName: String, pairingCode: String, onPaired: () -> Unit = {}) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _gatewayFeedback.value = GatewayActionFeedback(isBusy = true)
             when (val res = container.gatewayCoordinator.pairDevice(baseUrl, deviceName, pairingCode)) {
                 is ApiResult.Success -> {
                     _gatewayFeedback.value = GatewayActionFeedback(
                         successMessage = "Paired device ${res.data.deviceId.take(8)}… securely. Enable gateway when ready."
                     )
-                    onPaired()
+                    launch(Dispatchers.Main) { onPaired() }
                 }
                 is ApiResult.Failure -> {
                     _gatewayFeedback.value = GatewayActionFeedback(
@@ -266,7 +276,7 @@ class GatewayViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun enableGateway() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _gatewayFeedback.value = GatewayActionFeedback(isBusy = true)
             container.gatewayCoordinator.enableGateway().fold(
                 onSuccess = {
@@ -284,7 +294,7 @@ class GatewayViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun disableGateway() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _gatewayFeedback.value = GatewayActionFeedback(isBusy = true)
             container.gatewayCoordinator.disableGateway(
                 reason = "Disabled by administrator",
@@ -297,7 +307,7 @@ class GatewayViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun emergencyStopGateway() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _gatewayFeedback.value = GatewayActionFeedback(isBusy = true)
             container.gatewayCoordinator.disableGateway(
                 reason = "Emergency stop triggered by administrator",
@@ -310,7 +320,7 @@ class GatewayViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun manualSyncNow() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _gatewayFeedback.value = GatewayActionFeedback(isBusy = true)
             container.gatewayCoordinator.manualSyncNow().fold(
                 onSuccess = { msg -> _gatewayFeedback.value = GatewayActionFeedback(successMessage = msg) },
@@ -320,7 +330,7 @@ class GatewayViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun retryPendingEventUploads() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val count = container.gatewayCoordinator.flushPendingRemoteEvents()
             _gatewayFeedback.value = GatewayActionFeedback(
                 successMessage = "Retried pending event uploads ($count succeeded)."
@@ -329,7 +339,7 @@ class GatewayViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun setPushTargetType(targetType: PushTargetType) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _gatewayFeedback.value = GatewayActionFeedback(isBusy = true)
             val outcome = container.gatewayCoordinator.setPushTargetType(targetType)
             _gatewayFeedback.value = mapPushOutcome(outcome, "Switched push target mode to ${targetType.label}.")
@@ -337,7 +347,7 @@ class GatewayViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun retryPushRegistration() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _gatewayFeedback.value = GatewayActionFeedback(isBusy = true)
             val outcome = container.gatewayCoordinator.retryPushRegistration(forceRefreshFcm = true)
             _gatewayFeedback.value = mapPushOutcome(outcome, "FCM FID registration acknowledged by backend.")
@@ -362,7 +372,7 @@ class GatewayViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun disconnectDevice() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _gatewayFeedback.value = GatewayActionFeedback(isBusy = true)
             container.gatewayCoordinator.disconnectAndClearCredentials()
             _gatewayFeedback.value = GatewayActionFeedback(
@@ -433,6 +443,27 @@ class GatewayViewModel(private val container: AppContainer) : ViewModel() {
 
     fun setThemePreference(pref: ThemePreference) {
         viewModelScope.launch { container.preferencesRepository.setThemePreference(pref) }
+    }
+
+    fun setDedicatedDeviceMode(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.gatewayCoordinator.setDedicatedDeviceMode(enabled)
+        }
+    }
+
+    fun setUrgentWakeNotificationsEnabled(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.gatewayCoordinator.setUrgentWakeNotificationsEnabled(enabled)
+        }
+    }
+
+    fun captureDeepIdleDiagnosticSnapshot() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val snap = container.gatewayCoordinator.captureDeepIdleDiagnosticSnapshot()
+            _gatewayFeedback.value = GatewayActionFeedback(
+                successMessage = "Captured deep-idle snapshot (charging=${snap.chargingSourceLabel}, standby=${snap.appStandbyBucketLabel}, battOpt=${if (snap.isIgnoringBatteryOptimizations) "Unrestricted" else "Optimized"})."
+            )
+        }
     }
 
     fun clearDiagnosticLogs() {

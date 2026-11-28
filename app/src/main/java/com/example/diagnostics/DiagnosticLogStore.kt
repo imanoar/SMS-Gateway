@@ -5,6 +5,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
 import java.util.UUID
 
 enum class DiagnosticCategory(val label: String) {
@@ -30,19 +34,32 @@ data class DiagnosticLogEntry(
     val payload: String? = null
 )
 
+@Serializable
+private data class PersistedDiagnosticEntry(
+    val id: String,
+    val timestampEpochMs: Long,
+    val category: String,
+    val severity: String,
+    val title: String,
+    val summary: String,
+    val payload: String? = null
+)
+
 /**
- * Redacts credentials, bearer tokens, pairing codes, FCM registration targets,
- * raw phone numbers, and SMS content before any log entry enters Diagnostics.
+ * Redacts credentials, bearer tokens, pairing codes, FCM registration targets/FIDs,
+ * OTP values, raw phone numbers, and SMS content before any log entry enters Diagnostics
+ * or persisted sanitized history.
  */
 object DiagnosticMasker {
     private val bearerRegex = Regex("(?i)(Bearer\\s+)([A-Za-z0-9._\\-~+/]+=*)")
     private val secretFieldRegex = Regex(
-        """(?i)"(deviceToken|pairingCode|token|target|fcmToken|installationId|fid|authorization|password|apiKey|secret)"\s*:\s*"([^"]*)""""
+        """(?i)"(deviceToken|pairingCode|token|target|fcmToken|installationId|fid|authorization|password|apiKey|secret|otp|otpCode|verificationCode)"\s*:\s*"([^"]*)""""
     )
     private val messageFieldRegex = Regex(
         """(?i)"(message)"\s*:\s*"((?:\\.|[^"\\])*)""""
     )
     private val bdPhoneRegex = Regex("""\+8801[3-9]\d{8}""")
+    private val localBdPhoneRegex = Regex("""(?<!\d)01[3-9]\d{8}(?!\d)""")
 
     fun sanitize(raw: String?): String? {
         if (raw == null) return null
@@ -67,19 +84,31 @@ object DiagnosticMasker {
         result = bdPhoneRegex.replace(result) { match ->
             PhoneNormalizer.maskRecipient(match.value)
         }
+        result = localBdPhoneRegex.replace(result) { match ->
+            PhoneNormalizer.maskRecipient("+88${match.value}")
+        }
         return if (result.length > 1500) result.take(1500) + "…[truncated]" else result
     }
 }
 
 /**
- * Thread-safe in-memory ring buffer capturing real-time HTTP, Telephony, Push/FCM, and Worker logs
- * for the Diagnostics screen. Never persists raw payloads to disk or emits credentials to Logcat.
+ * Thread-safe ring buffer capturing real-time HTTP, Telephony, Push/FCM, and Worker logs
+ * for the Diagnostics screen.
+ *
+ * When [storageFile] is supplied (production app), persists ONLY already-masked entries
+ * (capped at [maxPersistedEntries]) so operators can diagnose background FCM / WorkManager /
+ * HTTP failures even after Android/OEM process recreation.
  */
 class DiagnosticLogStore(
     private val maxEntries: Int = 350,
-    private val clock: () -> Long = { System.currentTimeMillis() }
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val storageFile: File? = null,
+    private val maxPersistedEntries: Int = 180
 ) {
-    private val _logs = MutableStateFlow<List<DiagnosticLogEntry>>(emptyList())
+    private val persistLock = Any()
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    private val _logs = MutableStateFlow(loadPersistedEntries())
     val logs: StateFlow<List<DiagnosticLogEntry>> = _logs.asStateFlow()
 
     fun log(
@@ -97,10 +126,13 @@ class DiagnosticLogStore(
             summary = DiagnosticMasker.sanitize(summary) ?: summary,
             payload = DiagnosticMasker.sanitize(payload)
         )
+        var updatedList: List<DiagnosticLogEntry> = emptyList()
         _logs.update { current ->
             val next = listOf(entry) + current
-            if (next.size > maxEntries) next.take(maxEntries) else next
+            updatedList = if (next.size > maxEntries) next.take(maxEntries) else next
+            updatedList
         }
+        persistEntriesSafe(updatedList)
     }
 
     fun logHttp(
@@ -189,5 +221,68 @@ class DiagnosticLogStore(
 
     fun clear() {
         _logs.value = emptyList()
+        val file = storageFile ?: return
+        synchronized(persistLock) {
+            try {
+                if (file.exists()) file.delete()
+            } catch (_: Exception) {
+                // Best-effort clear
+            }
+        }
+    }
+
+    private fun loadPersistedEntries(): List<DiagnosticLogEntry> {
+        val file = storageFile ?: return emptyList()
+        if (!file.exists()) return emptyList()
+        return synchronized(persistLock) {
+            try {
+                val raw = file.readText(Charsets.UTF_8)
+                if (raw.isBlank()) return@synchronized emptyList()
+                val decoded = json.decodeFromString<List<PersistedDiagnosticEntry>>(raw)
+                decoded.take(maxEntries).map { item ->
+                    DiagnosticLogEntry(
+                        id = item.id,
+                        timestampEpochMs = item.timestampEpochMs,
+                        category = DiagnosticCategory.entries.firstOrNull { it.name == item.category }
+                            ?: DiagnosticCategory.SERVICE,
+                        severity = DiagnosticSeverity.entries.firstOrNull { it.name == item.severity }
+                            ?: DiagnosticSeverity.INFO,
+                        title = DiagnosticMasker.sanitize(item.title) ?: item.title,
+                        summary = DiagnosticMasker.sanitize(item.summary) ?: item.summary,
+                        payload = DiagnosticMasker.sanitize(item.payload)
+                    )
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
+
+    private fun persistEntriesSafe(entries: List<DiagnosticLogEntry>) {
+        val file = storageFile ?: return
+        synchronized(persistLock) {
+            try {
+                val toPersist = entries.take(maxPersistedEntries).map { e ->
+                    PersistedDiagnosticEntry(
+                        id = e.id,
+                        timestampEpochMs = e.timestampEpochMs,
+                        category = e.category.name,
+                        severity = e.severity.name,
+                        title = e.title,
+                        summary = e.summary,
+                        payload = e.payload
+                    )
+                }
+                val encoded = json.encodeToString(toPersist)
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(encoded, Charsets.UTF_8)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(encoded, Charsets.UTF_8)
+                    tmp.delete()
+                }
+            } catch (_: Exception) {
+                // Never crash runtime logging due to transient disk I/O issues
+            }
+        }
     }
 }

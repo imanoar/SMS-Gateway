@@ -1,6 +1,6 @@
-# Tukri SMS Gateway V2.0.1 — Backend API & FCM Integration Contract
+# Tukri SMS Gateway V2.0.3 — Backend API & Coordinated Urgent FCM Contract
 
-This document defines the V2.0.1 production contract between **Tukri SMS Gateway** (`bd.tukri.smsgateway.prototype`, `versionName = 2.0.1`, `versionCode = 5`) and the Cloudflare Workers backend (`https://sms.tukri.bd`).
+This document defines the V2.0.3 production contract between **Tukri SMS Gateway** (`bd.tukri.smsgateway.prototype`, `versionName = 2.0.3`, `versionCode = 7`) and the Cloudflare Workers backend (`https://sms.tukri.bd`).
 
 ## 1. Base URL, Transport & Authentication
 
@@ -49,7 +49,7 @@ Exchanges a single-use administrator pairing code for a long-lived device bearer
 {
   "pairingCode": "TUKRI-XXXX-XXXX",
   "deviceName": "Tukri Gateway Phone 01",
-  "appVersion": "2.0.1"
+  "appVersion": "2.0.3"
 }
 ```
 
@@ -72,7 +72,7 @@ Exchanges a single-use administrator pairing code for a long-lived device bearer
 ---
 
 ### 2.3 `PUT /api/v1/devices/push-registration`
-Registers or refreshes the device's FCM-confirmed **Firebase Installation ID (FID)** with the backend. Called automatically once paired and `TukriFirebaseMessagingService.onRegistered(installationId)` has confirmed FCM registration, on FID rotation, on app version upgrade (`2.0.0 → 2.0.1`), or on operator manual refresh (`Refresh FCM FID Registration`).
+Registers or refreshes the device's FCM-confirmed **Firebase Installation ID (FID)** with the backend. Called automatically once paired and `TukriFirebaseMessagingService.onRegistered(installationId)` has confirmed FCM registration, on FID rotation, on app version upgrade (`2.0.2 → 2.0.3`), or on operator manual refresh (`Refresh FCM FID Registration`).
 
 **Request:**
 ```json
@@ -80,7 +80,7 @@ Registers or refreshes the device's FCM-confirmed **Firebase Installation ID (FI
   "provider": "fcm",
   "targetType": "fid",
   "target": "<FCM_CONFIRMED_FIREBASE_INSTALLATION_ID>",
-  "appVersion": "2.0.1"
+  "appVersion": "2.0.3"
 }
 ```
 - `provider`: `"fcm"`
@@ -98,17 +98,17 @@ Registers or refreshes the device's FCM-confirmed **Firebase Installation ID (FI
   }
 }
 ```
-- The client transitions Push Registration state to **`REGISTERED`** **only** when HTTP `200` returns `ok == true` AND `data.registered == true`. If `data.registered == false`, the upload is recorded as `FAILED` and retried later.
+- Transitions Push Registration state to **`REGISTERED`** **only** when HTTP `200` returns `ok == true` AND `data.registered == true`.
 
 ---
 
 ### 2.4 `POST /api/v1/devices/sync`
-Combines device readiness telemetry and optional single-job claim in one event-driven request (no idle 10s polling).
+Combines device readiness telemetry and optional single-job claim in one event-driven request (zero idle 10s polling, zero continuous diagnostic telemetry upload).
 
 **Request:**
 ```json
 {
-  "appVersion": "2.0.1",
+  "appVersion": "2.0.3",
   "batteryLevel": 84,
   "smsPermission": true,
   "ready": true,
@@ -120,8 +120,8 @@ Combines device readiness telemetry and optional single-job claim in one event-d
 }
 ```
 - `reason`: `"push"` | `"recovery"` | `"network"` | `"operator"` | `"drain"`
-- `claim`: `true` only when the gateway is persistently enabled (`gatewayEnabled == true`), `SEND_SMS` + `READ_PHONE_STATE` permissions are granted, and an active Primary or Authorized Backup SIM subscription is ready. Otherwise `false` (health-only sync).
-- `simSlot`: Active physical SIM slot index (`0` or `1`, or `null` when unavailable).
+- `claim`: `true` only when the gateway is persistently enabled (`gatewayEnabled == true`), `SEND_SMS` + `READ_PHONE_STATE` permissions are granted, and an active Primary or Authorized Backup SIM subscription is ready.
+- Deep-idle operational telemetry (`doze`, `powerSave`, `standbyBucket`, `charging`, `networkValidated`, `fcmPriority`) is persisted **strictly locally** in sanitized Diagnostics (`sanitized_diagnostics.json`) and is **not** continuously uploaded to the Cloudflare backend.
 
 **Response (`200 OK`):**
 ```json
@@ -145,97 +145,60 @@ Combines device readiness telemetry and optional single-job claim in one event-d
   }
 }
 ```
-- **Production real-only enforcement:** `job.mode` MUST be `"real"`. Any non-`"real"` mode (such as `"simulate"`) is rejected client-side (`UNSUPPORTED_JOB_MODE`) without invoking `SmsManager`.
-- **Bounded drain with durable continuation:** When `moreEligible == true` and `job != null`, `GatewayCoordinator` issues follow-up `/sync` calls with `reason = "drain"` up to `SafetyLimits.MAX_DRAIN_ITERATIONS_PER_CYCLE` (`10` jobs per worker invocation). If `moreEligible` remains `true` at the cap, `GatewaySyncWorker` chains a unique continuation worker (`ExistingWorkPolicy.APPEND_OR_REPLACE`).
-- **Rate limiting (`429 Too Many Requests`):** Honors the `Retry-After` HTTP header before rescheduling `GatewaySyncWorker`.
-- **Token revocation (`401 Unauthorized`):** Immediately sets `gatewayEnabled = false`, cancels scheduled work, clears stored device credentials, and surfaces `REVOKED_DEVICE_TOKEN` on Dashboard.
+- **Production real-only enforcement:** `job.mode` MUST be `"real"`. Non-`"real"` modes are rejected (`UNSUPPORTED_JOB_MODE`).
+- **Bounded drain with durable continuation:** Up to `10` sequential jobs per worker invocation (`MAX_DRAIN_ITERATIONS_PER_CYCLE`), chaining `APPEND_OR_REPLACE` if `moreEligible == true`.
 
 ---
 
 ### 2.5 `POST /api/v1/devices/jobs/{jobId}/begin`
-**Sole authority for remote recipient authorization.** The Android client validates phone format (`+8801[3-9]XXXXXXXX`), expiry, segment limit, active SIM availability (resolving Primary SIM or Authorized Backup SIM *before* calling `/begin`), and Room duplicate-attempt protection, then requests dispatch authorization from `/begin`.
-
-The client does **not** reject claimed remote jobs based on any local allowlist. Both backend Strict Allowlist and One-Time Manual Test Approval policies are enforced exclusively by the backend here.
-
-**Request:**
-```json
-{
-  "attemptId": "att_01J...",
-  "segmentCount": 1,
-  "simSlot": 1
-}
-```
-
-**Response (`200 OK`):**
-```json
-{
-  "ok": true,
-  "data": {
-    "jobId": "job_01J...",
-    "attemptId": "att_01J...",
-    "status": "submitting",
-    "authorizedUntil": "2026-11-28T10:01:00Z"
-  }
-}
-```
-Only after HTTP `200 OK` with `ok == true` does the client invoke `AndroidSmsDispatcher` (`SmsManager`). If `/begin` returns `403`, `409`, `410`, or a network error, `SmsManager` is never called.
-
----
+**Sole authority for remote recipient authorization.** The Android client validates phone format (`+8801[3-9]XXXXXXXX`), expiry, segment limit, active SIM availability, and Room duplicate-attempt protection, then requests authorization from `/begin`. Both backend Strict Allowlist and One-Time Manual Test Approval policies are enforced exclusively here.
 
 ### 2.6 `POST /api/v1/devices/jobs/{jobId}/events`
-Reports durable, idempotent SMS lifecycle transitions triggered by native `SmsCallbackReceiver` intents (`RESULT_OK` sent parts, carrier delivery reports, radio/generic failures) or bounded 90s `SUBMITTING` callback timeout (`UNKNOWN`).
-
-**Request:**
-```json
-{
-  "attemptId": "att_01J...",
-  "eventId": "550e8400-e29b-41d4-a716-446655440000",
-  "status": "delivered",
-  "sentParts": 1,
-  "deliveredParts": 1,
-  "failedParts": 0,
-  "errorCode": null
-}
-```
-- `status`: `"sent"` | `"delivered"` | `"failed"` | `"unknown"`
-- `eventId`: Stable UUID per outbox row (`PendingJobEventEntity`) so backend deduplicates retries safely.
-- **Audited HTTP `409 Conflict` Handling:**
-  - **Known obsolete/duplicate codes** (`DUPLICATE_EVENT`, `OBSOLETE_EVENT`, `ALREADY_REPORTED`, `EVENT_ALREADY_RECORDED`, `JOB_ALREADY_CLOSED`, `ATTEMPT_ALREADY_CLOSED`, `ATTEMPT_EXPIRED`): cleanly close the outbox row and log `Event Upload Obsolete (409 <CODE>)`.
-  - **Unexpected `409` conflicts** (e.g., `OWNERSHIP_CONFLICT`, `INVALID_STATE_TRANSITION`): **NOT silently discarded**. The client stops retrying that attempt in the current cycle, records `HTTP 409 (<CODE>): <message>` on the outbox row and message timeline, logs an error in Diagnostics, and surfaces the code on Dashboard (`lastError`) for operator investigation. `EventSyncWorker` avoids tight infinite retry loops when only retained unexpected `409` conflicts remain.
-- **Offline / `5xx` / `429`:** Outbox row remains queued in Room and is retried by `EventSyncWorker` with `NetworkType.CONNECTED` and exponential backoff.
+Reports durable, idempotent SMS lifecycle transitions (`sent`, `delivered`, `failed`, `unknown`) with a stable `eventId` UUID per outbox row and audited HTTP `409 Conflict` handling.
 
 ---
 
-## 3. FCM Data-Only Wake-Up Payload Contract
+## 3. FCM Data-Only Wake-Up Contract & V2.0.3 Coordinated Urgent FCM Mode
 
-When a new SMS job becomes eligible for a paired device, the Cloudflare backend sends a **data-only** FCM v1 message (no `notification` block, and **zero** phone numbers, SMS text, or credentials) targeting the device's registered FID:
+### 3.1 Why Normal-Priority FCM Alone Fails During Prolonged Deep Doze
+Android Deep Doze intentionally **defers normal-priority FCM messages** and **defers WorkManager periodic recovery** until Doze maintenance windows (which stretch to 30m → 60m → 120m+ when unplugged). When SMS jobs have short expiration windows (e.g., 5–10 minutes), jobs expire before a normal-priority wake-up or maintenance window arrives.
+
+### 3.2 Recommended Coordinated Urgent Operational Wake-Up Payload (Backend Coordination)
+To wake a dedicated gateway device reliably from Android Doze while remaining fully compliant with Firebase Cloud Messaging policies, the Cloudflare backend should send a **data-only** FCM v1 message with `android.priority = "HIGH"` (still containing **zero** phone numbers, SMS bodies, OTPs, or credentials):
 
 ```json
 {
   "message": {
     "token": "<registered_fcm_fid>",
     "android": {
-      "priority": "NORMAL",
+      "priority": "HIGH",
       "collapse_key": "tukri_sms_jobs",
       "ttl": "300s"
     },
     "data": {
       "type": "sms_jobs_available",
       "version": "2",
-      "pendingCount": "1"
+      "pendingCount": "1",
+      "urgent": "true"
     }
   }
 }
 ```
 
-- `FcmWakeUpParser` requires `data["type"] == "sms_jobs_available"` and `data["version"] == "2"`.
-- Malformed or unknown payloads are safely ignored and logged as warnings in Diagnostics.
-- Receiving a valid wake-up emits `FCM_WAKE_RECEIVED`, persists `pendingWakeUpSync = true` in DataStore synchronously on FCM's worker thread, and enqueues `GatewaySyncWorker` (`reason = "push"`).
+### 3.3 Android Client Behavior (V2.0.3)
+- **Strict Payload Validation:** `FcmWakeUpParser` requires `type == "sms_jobs_available"` and `version == "2"`. Optional `pendingCount` (non-negative int) and `urgent == "true"` (or `priority == "high"`) hints are parsed safely without ever trusting SMS data from FCM.
+- **Compliant Masked Urgent Alert (Anti-Deprioritization):** When a high-priority or urgent wake-up arrives while the gateway is enabled and `Urgent Operational Wake Alerts` is ON (default ON):
+  1. `TukriFirebaseMessagingService.onMessageReceived` **immediately** posts a strictly masked, non-sensitive operator notification on channel `tukri_urgent_gateway_wake` (*"Tukri Gateway: Remote SMS Wake-Up — Processing authorized remote SMS queue in background"*, zero customer phone numbers/OTPs/message text, coalesced via single ID `2003` + 30-second rate-limit cooldown) **before** performing any network call.
+  2. This satisfies Google Play Services' rule that high-priority FCM messages must produce a user-visible notification (otherwise FCM automatically deprioritizes future messages to `NORMAL` over a 7-day rolling window).
+  3. Background WorkManager sync runs **immediately without requiring the operator to tap the notification**.
+- **Deprioritization Detection:** `TukriFirebaseMessagingService` inspects `RemoteMessage.originalPriority` vs `RemoteMessage.priority`. If Google Play Services downgraded `HIGH → NORMAL`, the app logs `FCM_PRIORITY_DEPRIORITIZED` (`WARN`), persists `lastFcmDeprioritized = true`, and surfaces a warning banner on the Dashboard.
+- **`onDeletedMessages()` Recovery:** If FCM collapses or drops queued wake-ups during prolonged idle/offline periods, `TukriFirebaseMessagingService.onDeletedMessages()` logs `FCM_MESSAGES_DELETED` with the full deep-idle snapshot, persists a durable pending wake-up, and schedules immediate WorkManager recovery.
+- **Backward Compatibility:** Normal-priority V2.0.2 wake-ups (`android.priority = "NORMAL"`, no `urgent` field) continue to work identically without posting notifications.
 
 ---
 
 ## 4. Verification Status
 
-All V2.0.1 API request/response schemas, `"standalone-prototype"` health compatibility, FID push registration (`targetType="fid"`, `appVersion="2.0.1"`), audited `409` conflict classification, `401`/`429` handling, and bounded drain behavior have been verified via automated JVM & Robolectric tests against `FakeGatewayApiClient`.
+All V2.0.3 API schemas, FID push registration (`appVersion = "2.0.3"`), urgent high-priority FCM wake-up handling, deprioritization detection, `onDeletedMessages()` recovery, and deep-idle snapshot sanitization are verified via automated JVM & Robolectric tests against `FakeGatewayApiClient`.
 
-Live end-to-end verification against `https://sms.tukri.bd` (including live server-side FCM v1 delivery to `tukri-sms-gateway` FIDs and live carrier SMS dispatch) must be executed on a physical dual-SIM Android phone once the backend FCM pipeline is deployed.
+Live end-to-end verification of high-priority FCM delivery from `https://sms.tukri.bd` during prolonged physical Doze on the Redmi Note 14 requires physical-device testing (see [`docs/DEDICATED_DEVICE_SETUP.md`](docs/DEDICATED_DEVICE_SETUP.md)).

@@ -44,32 +44,59 @@ data class AppSettings(
     val lastFcmRegisteredEpochMs: Long? = null,
     val lastPushRegisteredEpochMs: Long? = null,
     val lastWakeUpEpochMs: Long? = null,
-    /** Durable pending-wakeup flag surviving process death and active-worker completion races. */
+    /** Durable pending-wakeup flag surviving process death, HTTP failures, and active-worker completion races. */
     val pendingWakeUpSync: Boolean = false,
     val pendingWakeUpReason: String? = null,
+    val pendingWakeUpAtEpochMs: Long? = null,
     val lastSuccessfulSyncEpochMs: Long? = null,
+    val lastSyncReason: String? = null,
+    val lastSyncReady: Boolean? = null,
+    val lastConnectionFailureEpochMs: Long? = null,
+    val lastConnectionFailureCode: String? = null,
+    val lastConnectionFailureMessage: String? = null,
+    val lastTokenRevoked: Boolean = false,
     val lastPushSyncEpochMs: Long? = null,
     val lastRecoverySyncEpochMs: Long? = null,
     val lastJobClaimEpochMs: Long? = null,
     val lastSmsSubmittedEpochMs: Long? = null,
     val lastDeliveryCallbackEpochMs: Long? = null,
+    val lastWakePersistedEpochMs: Long? = null,
+    val lastWorkEnqueuedEpochMs: Long? = null,
+    val lastWorkStartedEpochMs: Long? = null,
+    val lastWorkBlockedOrDelayedEpochMs: Long? = null,
+    val lastBackendSyncStartedEpochMs: Long? = null,
+    val lastBackendSyncFailedEpochMs: Long? = null,
+    val lastEventUploadSucceededEpochMs: Long? = null,
+    val lastWorkId: String? = null,
+    val lastWorkState: String? = null,
+    val lastWorkRunAttempt: Int? = null,
     val recoveryIntervalSeconds: Int = SafetyLimits.DEFAULT_RECOVERY_INTERVAL_SECONDS,
     val localRecipientPolicy: LocalRecipientPolicy = LocalRecipientPolicy.MANUAL_AUTHORIZED,
     val localAllowedTestNumbers: List<String> = emptyList(),
     val estimatedSegmentCostBdt: String = "",
     val localHistoryRetentionDays: Int = 30,
-    val themePreference: ThemePreference = ThemePreference.SYSTEM
+    val themePreference: ThemePreference = ThemePreference.SYSTEM,
+    /** Explicit operator-enabled dedicated gateway device checklist & deep-idle mode. */
+    val dedicatedDeviceMode: Boolean = false,
+    /** Posts a masked operator alert when high-priority FCM wake-ups arrive (prevents FCM 7-day deprioritization). */
+    val urgentWakeNotificationsEnabled: Boolean = true,
+    val lastFcmOriginalPriority: String? = null,
+    val lastFcmDeliveredPriority: String? = null,
+    val lastFcmDeprioritized: Boolean = false,
+    val lastWorkExpeditedRequested: Boolean? = null,
+    val lastDeletedMessagesEpochMs: Long? = null
 )
 
 /**
  * Persists non-sensitive administrator preferences, durable wake-up coalescing flags,
- * operational timestamps, and persistent V2 gateway enablement via Jetpack DataStore.
+ * connection outcomes, operational stage timestamps, and persistent V2 gateway enablement
+ * via Jetpack DataStore.
  *
  * Security & Migration Notes:
  * - Sensitive device tokens and FCM-registered FIDs are NEVER stored here
  *   (they live encrypted in AndroidKeystoreCredentialStore).
  * - Only a SHA-256 deduplication hash of the uploaded FID is persisted here.
- * - Preserves all v1.x and v2.0.0 DataStore keys for seamless in-place upgrade.
+ * - Preserves all v1.x, v2.0.0, and v2.0.1 DataStore keys for seamless in-place upgrade.
  */
 class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
 
@@ -100,12 +127,29 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
             lastWakeUpEpochMs = prefs[KEY_LAST_WAKEUP_AT],
             pendingWakeUpSync = prefs[KEY_PENDING_WAKEUP_SYNC] ?: false,
             pendingWakeUpReason = prefs[KEY_PENDING_WAKEUP_REASON],
+            pendingWakeUpAtEpochMs = prefs[KEY_PENDING_WAKEUP_AT],
             lastSuccessfulSyncEpochMs = prefs[KEY_LAST_SUCCESSFUL_SYNC_AT],
+            lastSyncReason = prefs[KEY_LAST_SYNC_REASON],
+            lastSyncReady = prefs[KEY_LAST_SYNC_READY],
+            lastConnectionFailureEpochMs = prefs[KEY_LAST_CONN_FAILURE_AT],
+            lastConnectionFailureCode = prefs[KEY_LAST_CONN_FAILURE_CODE],
+            lastConnectionFailureMessage = prefs[KEY_LAST_CONN_FAILURE_MSG],
+            lastTokenRevoked = prefs[KEY_LAST_TOKEN_REVOKED] ?: false,
             lastPushSyncEpochMs = prefs[KEY_LAST_PUSH_SYNC_AT],
             lastRecoverySyncEpochMs = prefs[KEY_LAST_RECOVERY_SYNC_AT],
             lastJobClaimEpochMs = prefs[KEY_LAST_JOB_CLAIM_AT],
             lastSmsSubmittedEpochMs = prefs[KEY_LAST_SMS_SUBMITTED_AT],
             lastDeliveryCallbackEpochMs = prefs[KEY_LAST_DELIVERY_CALLBACK_AT],
+            lastWakePersistedEpochMs = prefs[KEY_LAST_WAKE_PERSISTED_AT],
+            lastWorkEnqueuedEpochMs = prefs[KEY_LAST_WORK_ENQUEUED_AT],
+            lastWorkStartedEpochMs = prefs[KEY_LAST_WORK_STARTED_AT],
+            lastWorkBlockedOrDelayedEpochMs = prefs[KEY_LAST_WORK_BLOCKED_AT],
+            lastBackendSyncStartedEpochMs = prefs[KEY_LAST_BACKEND_SYNC_STARTED_AT],
+            lastBackendSyncFailedEpochMs = prefs[KEY_LAST_BACKEND_SYNC_FAILED_AT],
+            lastEventUploadSucceededEpochMs = prefs[KEY_LAST_EVENT_UPLOAD_SUCCEEDED_AT],
+            lastWorkId = prefs[KEY_LAST_WORK_ID],
+            lastWorkState = prefs[KEY_LAST_WORK_STATE],
+            lastWorkRunAttempt = prefs[KEY_LAST_WORK_RUN_ATTEMPT],
             recoveryIntervalSeconds = (prefs[KEY_RECOVERY_INTERVAL_SECONDS]
                 ?: SafetyLimits.DEFAULT_RECOVERY_INTERVAL_SECONDS)
                 .coerceIn(SafetyLimits.MIN_RECOVERY_INTERVAL_SECONDS, SafetyLimits.MAX_RECOVERY_INTERVAL_SECONDS),
@@ -117,7 +161,14 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
             localHistoryRetentionDays = prefs[KEY_HISTORY_RETENTION_DAYS] ?: 30,
             themePreference = ThemePreference.fromName(
                 prefs[KEY_THEME_PREFERENCE] ?: ThemePreference.SYSTEM.name
-            )
+            ),
+            dedicatedDeviceMode = prefs[KEY_DEDICATED_DEVICE_MODE] ?: false,
+            urgentWakeNotificationsEnabled = prefs[KEY_URGENT_WAKE_NOTIFICATIONS_ENABLED] ?: true,
+            lastFcmOriginalPriority = prefs[KEY_LAST_FCM_ORIGINAL_PRIORITY],
+            lastFcmDeliveredPriority = prefs[KEY_LAST_FCM_DELIVERED_PRIORITY],
+            lastFcmDeprioritized = prefs[KEY_LAST_FCM_DEPRIORITIZED] ?: false,
+            lastWorkExpeditedRequested = prefs[KEY_LAST_WORK_EXPEDITED_REQUESTED],
+            lastDeletedMessagesEpochMs = prefs[KEY_LAST_DELETED_MESSAGES_AT]
         )
     }
 
@@ -137,6 +188,7 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
             if (!enabled) {
                 it[KEY_PENDING_WAKEUP_SYNC] = false
                 it.remove(KEY_PENDING_WAKEUP_REASON)
+                it.remove(KEY_PENDING_WAKEUP_AT)
             }
         }
     }
@@ -221,6 +273,8 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
         dataStore.edit {
             it[KEY_PENDING_WAKEUP_SYNC] = true
             it[KEY_PENDING_WAKEUP_REASON] = reason.wireValue
+            it[KEY_PENDING_WAKEUP_AT] = epochMs
+            it[KEY_LAST_WAKE_PERSISTED_AT] = epochMs
             if (reason == SyncReason.PUSH) {
                 it[KEY_LAST_WAKEUP_AT] = epochMs
             }
@@ -231,16 +285,43 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
         dataStore.edit {
             it[KEY_PENDING_WAKEUP_SYNC] = false
             it.remove(KEY_PENDING_WAKEUP_REASON)
+            it.remove(KEY_PENDING_WAKEUP_AT)
+        }
+    }
+
+    /**
+     * Race-free durable clear: only clears `pendingWakeUpSync` if no newer wake-up
+     * arrived after [capturedPendingAtEpochMs] while the sync HTTP call was in flight.
+     */
+    suspend fun clearPendingWakeUpIfNotNewerThan(capturedPendingAtEpochMs: Long?) {
+        dataStore.edit { prefs ->
+            val currentAt = prefs[KEY_PENDING_WAKEUP_AT]
+            if (currentAt == null || (capturedPendingAtEpochMs != null && currentAt <= capturedPendingAtEpochMs)) {
+                prefs[KEY_PENDING_WAKEUP_SYNC] = false
+                prefs.remove(KEY_PENDING_WAKEUP_REASON)
+                prefs.remove(KEY_PENDING_WAKEUP_AT)
+            }
         }
     }
 
     suspend fun recordSuccessfulSync(
         epochMs: Long,
         recoveryIntervalSeconds: Int,
-        reason: SyncReason? = null
+        reason: SyncReason? = null,
+        ready: Boolean? = null
     ) {
         dataStore.edit {
             it[KEY_LAST_SUCCESSFUL_SYNC_AT] = epochMs
+            if (reason != null) {
+                it[KEY_LAST_SYNC_REASON] = reason.wireValue
+            }
+            if (ready != null) {
+                it[KEY_LAST_SYNC_READY] = ready
+            }
+            it[KEY_LAST_TOKEN_REVOKED] = false
+            it.remove(KEY_LAST_CONN_FAILURE_AT)
+            it.remove(KEY_LAST_CONN_FAILURE_CODE)
+            it.remove(KEY_LAST_CONN_FAILURE_MSG)
             it[KEY_RECOVERY_INTERVAL_SECONDS] = recoveryIntervalSeconds.coerceIn(
                 SafetyLimits.MIN_RECOVERY_INTERVAL_SECONDS,
                 SafetyLimits.MAX_RECOVERY_INTERVAL_SECONDS
@@ -251,6 +332,105 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
                 else -> Unit
             }
         }
+    }
+
+    suspend fun recordConnectionFailure(
+        epochMs: Long,
+        code: String,
+        message: String,
+        isAuthFailure: Boolean = false
+    ) {
+        dataStore.edit {
+            it[KEY_LAST_CONN_FAILURE_AT] = epochMs
+            it[KEY_LAST_CONN_FAILURE_CODE] = code
+            it[KEY_LAST_CONN_FAILURE_MSG] = message.take(300)
+            it[KEY_LAST_BACKEND_SYNC_FAILED_AT] = epochMs
+            if (isAuthFailure) {
+                it[KEY_LAST_TOKEN_REVOKED] = true
+            }
+        }
+    }
+
+    suspend fun clearConnectionStateOnDisconnectOrPair() {
+        dataStore.edit {
+            it[KEY_LAST_TOKEN_REVOKED] = false
+            it.remove(KEY_LAST_CONN_FAILURE_AT)
+            it.remove(KEY_LAST_CONN_FAILURE_CODE)
+            it.remove(KEY_LAST_CONN_FAILURE_MSG)
+        }
+    }
+
+    suspend fun recordWorkEnqueued(
+        epochMs: Long,
+        workId: String?,
+        state: String?,
+        expeditedRequested: Boolean? = null
+    ) {
+        dataStore.edit {
+            it[KEY_LAST_WORK_ENQUEUED_AT] = epochMs
+            if (!workId.isNullOrBlank()) it[KEY_LAST_WORK_ID] = workId
+            if (!state.isNullOrBlank()) it[KEY_LAST_WORK_STATE] = state
+            if (expeditedRequested != null) it[KEY_LAST_WORK_EXPEDITED_REQUESTED] = expeditedRequested
+        }
+    }
+
+    suspend fun recordFcmPriorityMetrics(
+        originalPriority: String,
+        deliveredPriority: String,
+        deprioritized: Boolean
+    ) {
+        dataStore.edit {
+            it[KEY_LAST_FCM_ORIGINAL_PRIORITY] = originalPriority
+            it[KEY_LAST_FCM_DELIVERED_PRIORITY] = deliveredPriority
+            it[KEY_LAST_FCM_DEPRIORITIZED] = deprioritized
+        }
+    }
+
+    suspend fun recordDeletedMessages(epochMs: Long) {
+        dataStore.edit {
+            it[KEY_LAST_DELETED_MESSAGES_AT] = epochMs
+        }
+    }
+
+    suspend fun setDedicatedDeviceMode(enabled: Boolean) {
+        dataStore.edit { it[KEY_DEDICATED_DEVICE_MODE] = enabled }
+    }
+
+    suspend fun setUrgentWakeNotificationsEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_URGENT_WAKE_NOTIFICATIONS_ENABLED] = enabled }
+    }
+
+    suspend fun recordWorkStarted(epochMs: Long, workId: String?, runAttempt: Int) {
+        dataStore.edit {
+            it[KEY_LAST_WORK_STARTED_AT] = epochMs
+            if (!workId.isNullOrBlank()) it[KEY_LAST_WORK_ID] = workId
+            it[KEY_LAST_WORK_STATE] = "RUNNING"
+            it[KEY_LAST_WORK_RUN_ATTEMPT] = runAttempt
+        }
+    }
+
+    suspend fun recordWorkBlockedOrDelayed(epochMs: Long, workId: String?, state: String?, runAttempt: Int?) {
+        dataStore.edit {
+            it[KEY_LAST_WORK_BLOCKED_AT] = epochMs
+            if (!workId.isNullOrBlank()) it[KEY_LAST_WORK_ID] = workId
+            if (!state.isNullOrBlank()) it[KEY_LAST_WORK_STATE] = state
+            if (runAttempt != null) it[KEY_LAST_WORK_RUN_ATTEMPT] = runAttempt
+        }
+    }
+
+    suspend fun recordWorkCompleted(workId: String?, state: String) {
+        dataStore.edit {
+            if (!workId.isNullOrBlank()) it[KEY_LAST_WORK_ID] = workId
+            it[KEY_LAST_WORK_STATE] = state
+        }
+    }
+
+    suspend fun recordBackendSyncStarted(epochMs: Long) {
+        dataStore.edit { it[KEY_LAST_BACKEND_SYNC_STARTED_AT] = epochMs }
+    }
+
+    suspend fun recordEventUploadSucceeded(epochMs: Long) {
+        dataStore.edit { it[KEY_LAST_EVENT_UPLOAD_SUCCEEDED_AT] = epochMs }
     }
 
     suspend fun recordJobClaimed(epochMs: Long) {
@@ -328,5 +508,33 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
         private val KEY_LAST_SMS_SUBMITTED_AT = longPreferencesKey("v2_last_sms_submitted_at")
         private val KEY_LAST_DELIVERY_CALLBACK_AT = longPreferencesKey("v2_last_delivery_callback_at")
         private val KEY_RECOVERY_INTERVAL_SECONDS = intPreferencesKey("v2_recovery_interval_seconds")
+
+        // V2.0.2 Persistent connection outcome, race-free wake timestamp, and WorkManager stage diagnostics
+        private val KEY_PENDING_WAKEUP_AT = longPreferencesKey("v2_pending_wakeup_at")
+        private val KEY_LAST_SYNC_REASON = stringPreferencesKey("v2_last_sync_reason")
+        private val KEY_LAST_SYNC_READY = booleanPreferencesKey("v2_last_sync_ready")
+        private val KEY_LAST_CONN_FAILURE_AT = longPreferencesKey("v2_last_conn_failure_at")
+        private val KEY_LAST_CONN_FAILURE_CODE = stringPreferencesKey("v2_last_conn_failure_code")
+        private val KEY_LAST_CONN_FAILURE_MSG = stringPreferencesKey("v2_last_conn_failure_msg")
+        private val KEY_LAST_TOKEN_REVOKED = booleanPreferencesKey("v2_last_token_revoked")
+        private val KEY_LAST_WAKE_PERSISTED_AT = longPreferencesKey("v2_last_wake_persisted_at")
+        private val KEY_LAST_WORK_ENQUEUED_AT = longPreferencesKey("v2_last_work_enqueued_at")
+        private val KEY_LAST_WORK_STARTED_AT = longPreferencesKey("v2_last_work_started_at")
+        private val KEY_LAST_WORK_BLOCKED_AT = longPreferencesKey("v2_last_work_blocked_at")
+        private val KEY_LAST_BACKEND_SYNC_STARTED_AT = longPreferencesKey("v2_last_backend_sync_started_at")
+        private val KEY_LAST_BACKEND_SYNC_FAILED_AT = longPreferencesKey("v2_last_backend_sync_failed_at")
+        private val KEY_LAST_EVENT_UPLOAD_SUCCEEDED_AT = longPreferencesKey("v2_last_event_upload_succeeded_at")
+        private val KEY_LAST_WORK_ID = stringPreferencesKey("v2_last_work_id")
+        private val KEY_LAST_WORK_STATE = stringPreferencesKey("v2_last_work_state")
+        private val KEY_LAST_WORK_RUN_ATTEMPT = intPreferencesKey("v2_last_work_run_attempt")
+
+        // V2.0.3 Dedicated device mode, urgent wake notifications, FCM priority & deep-idle diagnostics
+        private val KEY_DEDICATED_DEVICE_MODE = booleanPreferencesKey("v2_dedicated_device_mode")
+        private val KEY_URGENT_WAKE_NOTIFICATIONS_ENABLED = booleanPreferencesKey("v2_urgent_wake_notifications_enabled")
+        private val KEY_LAST_FCM_ORIGINAL_PRIORITY = stringPreferencesKey("v2_last_fcm_original_priority")
+        private val KEY_LAST_FCM_DELIVERED_PRIORITY = stringPreferencesKey("v2_last_fcm_delivered_priority")
+        private val KEY_LAST_FCM_DEPRIORITIZED = booleanPreferencesKey("v2_last_fcm_deprioritized")
+        private val KEY_LAST_WORK_EXPEDITED_REQUESTED = booleanPreferencesKey("v2_last_work_expedited_requested")
+        private val KEY_LAST_DELETED_MESSAGES_AT = longPreferencesKey("v2_last_deleted_messages_at")
     }
 }

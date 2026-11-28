@@ -58,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.domain.BackendConnectionState
 import com.example.domain.PushRegistrationState
 import com.example.domain.SafetyLimits
 import com.example.ui.GatewayViewModel
@@ -98,6 +99,10 @@ fun DashboardScreen(
     val backupSim = if (settings.backupSimAuthorized) {
         telemetry.activeSims.firstOrNull { it.subscriptionId == settings.backupSimSubscriptionId }
     } else null
+
+    LaunchedEffect(Unit) {
+        viewModel.onDashboardOpened()
+    }
 
     LaunchedEffect(settings.selectedSimSubscriptionId) {
         viewModel.syncMonitoredSubscription(settings.selectedSimSubscriptionId)
@@ -348,39 +353,184 @@ fun DashboardScreen(
             }
         }
 
+        // Platform / OEM Background Restriction & Deep-Idle Warnings (V2.0.3)
+        val restrictions = telemetry.platformRestrictions
+        val deepIdle = telemetry.deepIdleSnapshot
+        val hasPlatformRestrictionWarning = restrictions.isBackgroundRestricted ||
+            restrictions.isDataSaverRestricting ||
+            !restrictions.playServicesSupportsFid ||
+            !telemetry.isBatteryOptimizationIgnored ||
+            deepIdle.isPowerSaveMode ||
+            session.workerHealth.lastFcmDeprioritized ||
+            (settings.dedicatedDeviceMode && !deepIdle.isCharging) ||
+            (settings.urgentWakeNotificationsEnabled && !deepIdle.urgentChannelEnabled)
+        if (session.gatewayEnabled && (hasPlatformRestrictionWarning || restrictions.isXiaomiOrRedmi)) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (session.workerHealth.lastFcmDeprioritized) {
+                        WarningBanner(
+                            title = "FCM High-Priority Message Deprioritized",
+                            message = "Google Play Services downgraded a HIGH-priority wake-up to ${session.workerHealth.lastFcmDeliveredPriority ?: "NORMAL"}. Verify Notification Permission and Urgent Wake Channel are enabled in Setup.",
+                            isError = true
+                        )
+                    }
+                    if (restrictions.isBackgroundRestricted) {
+                        WarningBanner(
+                            title = "Android Background Restriction Active",
+                            message = "App is marked background-restricted by Android (ActivityManager.isBackgroundRestricted). FCM wake-ups and WorkManager syncs may be delayed or blocked. Open Setup → App Info → Battery → Unrestricted.",
+                            isError = true
+                        )
+                    }
+                    if (restrictions.isDataSaverRestricting) {
+                        WarningBanner(
+                            title = "Android Data Saver Restricting Background Data",
+                            message = "Data Saver is blocking background network access for this app. Enable Unrestricted data usage in App Info → Mobile data & Wi-Fi.",
+                            isError = true
+                        )
+                    }
+                    if (deepIdle.isPowerSaveMode) {
+                        WarningBanner(
+                            title = "Android Power Saver Active",
+                            message = "System Battery Saver restricts background network and defers WorkManager jobs. Disable Battery Saver on dedicated gateway devices.",
+                            isError = true
+                        )
+                    }
+                    if (settings.dedicatedDeviceMode && !deepIdle.isCharging) {
+                        WarningBanner(
+                            title = "Dedicated Gateway Unplugged (Deep Doze Risk)",
+                            message = "Device is on battery (${telemetry.batteryLevel}%). Keep dedicated SMS gateway phones connected to continuous AC/USB power to prevent Android Deep Doze deferral."
+                        )
+                    }
+                    if (settings.urgentWakeNotificationsEnabled && !deepIdle.urgentChannelEnabled) {
+                        WarningBanner(
+                            title = "Urgent Wake Notification Channel Disabled",
+                            message = "Notifications or the Urgent SMS Gateway Wake-Ups channel are disabled. Enable them in Setup so high-priority FCM wake-ups are not deprioritized during deep idle."
+                        )
+                    }
+                    if (!restrictions.playServicesSupportsFid) {
+                        WarningBanner(
+                            title = "Google Play Services Update Recommended for FID",
+                            message = "Detected Play Services version ${restrictions.playServicesVersionCode ?: "missing"} (recommended >= ${SafetyLimits.MIN_PLAY_SERVICES_VERSION_FOR_FID} for modern FCM FID delivery).",
+                            isError = !restrictions.playServicesAvailable
+                        )
+                    }
+                    if (!telemetry.isBatteryOptimizationIgnored) {
+                        WarningBanner(
+                            title = if (restrictions.isXiaomiOrRedmi) {
+                                "Xiaomi / Redmi Battery Saver Active"
+                            } else {
+                                "Battery Optimization Active"
+                            },
+                            message = if (restrictions.isXiaomiOrRedmi) {
+                                "Detected ${restrictions.deviceSummary}. On HyperOS/MIUI, set App Battery Saver to 'No restrictions' and enable Background Autostart in Setup for reliable background sync."
+                            } else {
+                                "Disable battery optimization for Tukri SMS Gateway in Setup so Doze/OEM policies do not defer background sync."
+                            }
+                        )
+                    } else if (restrictions.isXiaomiOrRedmi && !restrictions.isBackgroundRestricted) {
+                        WarningBanner(
+                            title = "Xiaomi / Redmi HyperOS Manual Verification",
+                            message = "Detected ${restrictions.deviceSummary}. Android cannot query HyperOS Autostart directly — manually confirm Autostart ON, Battery Saver 'No restrictions', continuous USB power, and never Force Stop."
+                        )
+                    }
+                }
+            }
+        }
+
         // 2. Backend Connection, Background Workers & Operational Timestamps
         item {
             val worker = session.workerHealth
+            val (connBg, connFg) = when (session.connectionState) {
+                BackendConnectionState.CONNECTED_RECENTLY_SYNCED ->
+                    semantic.positive.copy(alpha = 0.18f) to semantic.positive
+                BackendConnectionState.READY_AWAITING_WAKEUP ->
+                    cs.primaryContainer to cs.onPrimaryContainer
+                BackendConnectionState.SYNCING ->
+                    cs.tertiaryContainer to cs.onTertiaryContainer
+                BackendConnectionState.STALE_SYNC_OVERDUE ->
+                    semantic.warning.copy(alpha = 0.20f) to semantic.warning
+                BackendConnectionState.NO_NETWORK,
+                BackendConnectionState.BACKEND_UNREACHABLE,
+                BackendConnectionState.AUTHENTICATION_FAILED ->
+                    cs.errorContainer to cs.onErrorContainer
+                BackendConnectionState.DISABLED,
+                BackendConnectionState.UNPAIRED ->
+                    cs.surfaceVariant to cs.onSurfaceVariant
+            }
+
             GatewaySectionCard(
                 title = "Backend Connection & Background Sync",
                 subtitle = creds?.backendBaseUrl ?: settings.backendBaseUrl,
                 trailing = {
                     StatusPill(
-                        text = when {
-                            !session.isPaired -> "UNPAIRED"
-                            session.tokenRevoked -> "REVOKED"
-                            session.isConnected -> "CONNECTED"
-                            else -> "OFFLINE"
-                        },
-                        containerColor = if (session.isConnected && !session.tokenRevoked) {
-                            cs.primaryContainer
-                        } else {
-                            cs.errorContainer
-                        },
-                        contentColor = if (session.isConnected && !session.tokenRevoked) {
-                            cs.onPrimaryContainer
-                        } else {
-                            cs.onErrorContainer
-                        },
+                        text = session.connectionState.shortBadge,
+                        containerColor = connBg,
+                        contentColor = connFg,
                         modifier = Modifier.testTag("dashboard_backend_status_pill")
                     )
                 }
             ) {
+                Text(
+                    text = "${session.connectionState.label} — ${session.connectionStateDetail}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant,
+                    modifier = Modifier.testTag("dashboard_backend_status_detail")
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = cs.outlineVariant)
+                TelemetryInfoRow(
+                    icon = if (telemetry.internetConnected) Icons.Default.CloudDone else Icons.Default.CloudOff,
+                    label = "Internet Connectivity",
+                    value = if (telemetry.internetConnected) {
+                        "Online (${telemetry.networkType})"
+                    } else {
+                        "No Network"
+                    },
+                    valueColor = if (telemetry.internetConnected) semantic.positive else cs.error
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                TelemetryInfoRow(
+                    icon = Icons.Default.Security,
+                    label = "Backend Auth",
+                    value = when {
+                        !session.isPaired -> "Unpaired"
+                        session.tokenRevoked -> "Revoked (401)"
+                        else -> "Paired"
+                    },
+                    valueColor = when {
+                        session.tokenRevoked -> cs.error
+                        session.isPaired -> semantic.positive
+                        else -> cs.onSurfaceVariant
+                    }
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                TelemetryInfoRow(
+                    icon = Icons.Default.Sync,
+                    label = "Last Successful Sync",
+                    value = buildString {
+                        append(formatTimeOnly(worker.lastSyncEpochMs ?: session.lastSyncEpochMs))
+                        worker.lastSyncReason?.let { append(" (${it.wireValue})") }
+                        worker.lastSyncReady?.let { append(if (it) " • ready" else " • not ready") }
+                    }
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                TelemetryInfoRow(
+                    icon = Icons.Default.CloudOff,
+                    label = "Last Actual Failure",
+                    value = if (session.lastConnectionFailureEpochMs != null) {
+                        "${session.lastErrorCode ?: "ERR"} • ${formatTimeOnly(session.lastConnectionFailureEpochMs)}"
+                    } else {
+                        "None"
+                    },
+                    valueColor = if (session.lastConnectionFailureEpochMs != null) cs.error else semantic.positive
+                )
+                HorizontalDivider(color = cs.outlineVariant)
                 TelemetryInfoRow(
                     icon = Icons.Default.WorkHistory,
-                    label = "Background Worker Scheduled",
+                    label = "WorkManager Recovery",
                     value = if (worker.periodicRecoveryScheduled) {
-                        "Scheduled (${worker.recoveryIntervalSeconds / 60}m recovery)"
+                        "Scheduled (${worker.recoveryIntervalSeconds / 60}m)" +
+                            (worker.livePeriodicRecoveryWorkState?.let { " • $it" } ?: "")
                     } else {
                         "Not Scheduled"
                     },
@@ -388,9 +538,27 @@ fun DashboardScreen(
                 )
                 HorizontalDivider(color = cs.outlineVariant)
                 TelemetryInfoRow(
+                    icon = Icons.Default.WorkHistory,
+                    label = "Last Sync Worker",
+                    value = buildString {
+                        append(worker.liveUniqueSyncWorkState ?: worker.lastWorkState ?: "Idle")
+                        worker.lastWorkId?.let { append(" • ${it.take(8)}") }
+                        worker.lastWorkRunAttempt?.let { if (it > 0) append(" (try $it)") }
+                        worker.lastWorkExpeditedRequested?.let { append(if (it) " • expedited" else " • standard") }
+                    }
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                TelemetryInfoRow(
                     icon = Icons.Default.NotificationsActive,
                     label = "Last Push-Triggered Sync",
-                    value = formatTimeOnly(worker.lastPushSyncEpochMs)
+                    value = buildString {
+                        append(formatTimeOnly(worker.lastPushSyncEpochMs))
+                        if (worker.lastFcmDeliveredPriority != null) {
+                            append(" • ${worker.lastFcmDeliveredPriority}")
+                            if (worker.lastFcmDeprioritized) append(" (DEPRIORITIZED)")
+                        }
+                    },
+                    valueColor = if (worker.lastFcmDeprioritized) cs.error else cs.onSurface
                 )
                 HorizontalDivider(color = cs.outlineVariant)
                 TelemetryInfoRow(
@@ -601,6 +769,7 @@ fun DashboardScreen(
                     }
                 }
             ) {
+                val env = telemetry.deepIdleSnapshot
                 TelemetryInfoRow(
                     icon = Icons.Default.SimCard,
                     label = "Primary SIM",
@@ -616,16 +785,37 @@ fun DashboardScreen(
                 HorizontalDivider(color = cs.outlineVariant)
                 TelemetryInfoRow(
                     icon = Icons.Default.Security,
-                    label = "SEND_SMS Permission",
-                    value = if (telemetry.smsPermissionGranted) "Granted" else "Missing",
-                    valueColor = if (telemetry.smsPermissionGranted) semantic.positive else cs.error
+                    label = "Dedicated Gateway Mode",
+                    value = if (settings.dedicatedDeviceMode) "ENABLED" else "Standard",
+                    valueColor = if (settings.dedicatedDeviceMode) semantic.positive else cs.onSurfaceVariant
                 )
                 HorizontalDivider(color = cs.outlineVariant)
                 TelemetryInfoRow(
                     icon = Icons.Default.BatteryChargingFull,
-                    label = "Battery & Optimization",
-                    value = "${telemetry.batteryLevel}% • ${if (telemetry.isBatteryOptimizationIgnored) "Unrestricted" else "Optimized"}",
-                    valueColor = if (telemetry.isBatteryOptimizationIgnored) semantic.positive else semantic.warning
+                    label = "Power & Battery Opt",
+                    value = "${telemetry.batteryLevel}% • ${if (env.isCharging) "Charging (${env.chargingSourceLabel})" else "Unplugged"} • ${if (telemetry.isBatteryOptimizationIgnored) "Unrestricted" else "Optimized"}",
+                    valueColor = if (env.isCharging && telemetry.isBatteryOptimizationIgnored) semantic.positive else semantic.warning
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                TelemetryInfoRow(
+                    icon = Icons.Default.WorkHistory,
+                    label = "Standby Bucket & Doze",
+                    value = "${env.appStandbyBucketLabel} • ${if (env.isDeviceIdleMode) "Doze IDLE" else "Awake"}",
+                    valueColor = if (!env.isDeviceIdleMode && env.appStandbyBucketLabel in setOf("EXEMPTED", "ACTIVE", "WORKING_SET")) semantic.positive else semantic.warning
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                TelemetryInfoRow(
+                    icon = Icons.Default.NotificationsActive,
+                    label = "Urgent Wake Channel",
+                    value = if (env.urgentChannelEnabled) "Ready" else "Blocked / Disabled",
+                    valueColor = if (env.urgentChannelEnabled) semantic.positive else semantic.warning
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                TelemetryInfoRow(
+                    icon = Icons.Default.Security,
+                    label = "SEND_SMS Permission",
+                    value = if (telemetry.smsPermissionGranted) "Granted" else "Missing",
+                    valueColor = if (telemetry.smsPermissionGranted) semantic.positive else cs.error
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))

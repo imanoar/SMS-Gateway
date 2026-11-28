@@ -194,7 +194,7 @@ class GatewayV2BackgroundRobolectricTest {
         assertEquals("fcm", fakeApi.pushRegistrations.first().provider)
         assertEquals("fid", fakeApi.pushRegistrations.first().targetType)
         assertEquals(secretFid1, fakeApi.pushRegistrations.first().target)
-        assertEquals("2.0.1", fakeApi.pushRegistrations.first().appVersion)
+        assertEquals(SafetyLimits.APP_VERSION, fakeApi.pushRegistrations.first().appVersion)
         assertTrue(pushManager.health.value.backendRegistered)
         assertEquals(PushRegistrationState.REGISTERED, pushManager.health.value.state)
         assertTrue(diagnostics.logs.value.any { it.title == "BACKEND_PUSH_REGISTRATION_SUCCEEDED" })

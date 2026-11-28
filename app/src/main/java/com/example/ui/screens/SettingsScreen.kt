@@ -44,6 +44,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -61,9 +62,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.domain.LocalRecipientPolicy
 import com.example.domain.PhoneNormalizer
-import com.example.domain.PushTargetType
+import com.example.domain.PushRegistrationState
 import com.example.domain.SafetyLimits
 import com.example.domain.ThemePreference
+import com.example.push.GatewayNotificationHelper
 import com.example.ui.GatewayViewModel
 import com.example.ui.components.GatewaySectionCard
 import com.example.ui.components.StatusPill
@@ -198,19 +200,153 @@ fun SettingsScreen(
             }
         }
 
-        // 2. Permissions & Dedicated Device Readiness
+        // 2. Dedicated Gateway Device Mode, Deep-Idle Readiness & Permissions (V2.0.3)
         item {
+            val restrictions = telemetry.platformRestrictions
+            val deepIdle = telemetry.deepIdleSnapshot
             GatewaySectionCard(
-                title = "Permissions & Dedicated Device Readiness",
-                subtitle = "Least-privilege permissions + battery optimization check"
+                title = "Dedicated Gateway Mode & Deep-Idle Readiness",
+                subtitle = restrictions.deviceSummary,
+                trailing = {
+                    StatusPill(
+                        text = if (settings.dedicatedDeviceMode) "DEDICATED" else "STANDARD",
+                        containerColor = if (settings.dedicatedDeviceMode) cs.primaryContainer else cs.surfaceVariant,
+                        contentColor = if (settings.dedicatedDeviceMode) cs.onPrimaryContainer else cs.onSurfaceVariant
+                    )
+                }
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Dedicated Gateway Device Mode", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Enables continuous external power alerts, deep-idle readiness diagnostics, and dedicated gateway operational checks.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = settings.dedicatedDeviceMode,
+                        onCheckedChange = { viewModel.setDedicatedDeviceMode(it) },
+                        modifier = Modifier.testTag("settings_dedicated_mode_switch")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                HorizontalDivider(color = cs.outlineVariant)
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Urgent Operational Wake Alerts", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "When the backend sends high-priority FCM wake-ups, posts a masked alert (zero customer data) so Android/FCM does not deprioritize future wake-ups.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = settings.urgentWakeNotificationsEnabled,
+                        onCheckedChange = { viewModel.setUrgentWakeNotificationsEnabled(it) },
+                        modifier = Modifier.testTag("settings_urgent_notif_switch")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = cs.outlineVariant)
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("Observable Android System States", style = MaterialTheme.typography.titleSmall)
+                Spacer(modifier = Modifier.height(4.dp))
+
+                PermissionStatusRow(
+                    label = "External Power / Charging (Recommended for 24/7)",
+                    granted = deepIdle.isCharging,
+                    grantedText = "CHARGING (${deepIdle.chargingSourceLabel})",
+                    deniedText = "UNPLUGGED (${telemetry.batteryLevel}%)"
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                PermissionStatusRow(
+                    label = "Android Deep Doze Idle Mode",
+                    granted = !deepIdle.isDeviceIdleMode,
+                    grantedText = "AWAKE",
+                    deniedText = "DOZE IDLE"
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                PermissionStatusRow(
+                    label = "Android Power Saver",
+                    granted = !deepIdle.isPowerSaveMode,
+                    grantedText = "OFF",
+                    deniedText = "ACTIVE"
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                PermissionStatusRow(
+                    label = "App Standby Bucket",
+                    granted = deepIdle.appStandbyBucketLabel in setOf("EXEMPTED", "ACTIVE", "WORKING_SET"),
+                    grantedText = deepIdle.appStandbyBucketLabel,
+                    deniedText = deepIdle.appStandbyBucketLabel
+                )
+                HorizontalDivider(color = cs.outlineVariant)
                 PermissionStatusRow("SEND_SMS (Carrier SMS dispatch)", telemetry.smsPermissionGranted)
                 HorizontalDivider(color = cs.outlineVariant)
                 PermissionStatusRow("READ_PHONE_STATE (Dual-SIM & RF signal)", telemetry.phoneStatePermissionGranted)
                 HorizontalDivider(color = cs.outlineVariant)
-                PermissionStatusRow("POST_NOTIFICATIONS (Operational alerts)", telemetry.notificationPermissionGranted)
+                PermissionStatusRow(
+                    label = "Notifications & Urgent Wake Channel",
+                    granted = deepIdle.notificationsEnabled && deepIdle.urgentChannelEnabled,
+                    grantedText = "READY",
+                    deniedText = if (!deepIdle.notificationsEnabled) "DENIED" else "CHANNEL OFF"
+                )
                 HorizontalDivider(color = cs.outlineVariant)
-                PermissionStatusRow("Battery Optimization Unrestricted", telemetry.isBatteryOptimizationIgnored)
+                PermissionStatusRow(
+                    label = "Battery Optimization Exemption",
+                    granted = telemetry.isBatteryOptimizationIgnored,
+                    grantedText = "UNRESTRICTED",
+                    deniedText = "OPTIMIZED"
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                PermissionStatusRow(
+                    label = "Android Background Execution Unrestricted",
+                    granted = !restrictions.isBackgroundRestricted,
+                    grantedText = "UNRESTRICTED",
+                    deniedText = "RESTRICTED"
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                PermissionStatusRow(
+                    label = "Data Saver Background Data",
+                    granted = !restrictions.isDataSaverRestricting,
+                    grantedText = "ALLOWED",
+                    deniedText = "RESTRICTED"
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                PermissionStatusRow(
+                    label = "Validated Internet Connectivity",
+                    granted = deepIdle.internetConnected && deepIdle.networkValidated,
+                    grantedText = "VALIDATED (${deepIdle.networkType})",
+                    deniedText = if (deepIdle.internetConnected) "UNVALIDATED" else "OFFLINE"
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                PermissionStatusRow(
+                    label = "Google Play Services (FID >= 26.12)",
+                    granted = restrictions.playServicesSupportsFid,
+                    grantedText = restrictions.playServicesVersionCode?.let { "OK ($it)" } ?: "OK",
+                    deniedText = restrictions.playServicesVersionCode?.let { "OLD ($it)" } ?: "MISSING"
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                PermissionStatusRow(
+                    label = "FCM Backend Registration",
+                    granted = session.pushHealth.state == PushRegistrationState.REGISTERED,
+                    grantedText = "REGISTERED",
+                    deniedText = session.pushHealth.state.name
+                )
 
                 Spacer(modifier = Modifier.height(10.dp))
                 Row(
@@ -261,7 +397,9 @@ fun SettingsScreen(
                             context.startActivity(fallback)
                         }
                     },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_battery_opt_button")
                 ) {
                     Icon(Icons.Default.BatteryAlert, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -269,8 +407,79 @@ fun SettingsScreen(
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        GatewayNotificationHelper.ensureChannelsCreated(context)
+                        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                putExtra(Settings.EXTRA_CHANNEL_ID, GatewayNotificationHelper.CHANNEL_URGENT_GATEWAY_WAKE)
+                            }
+                        } else {
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", context.packageName, null)
+                            }
+                        }
+                        try {
+                            context.startActivity(intent)
+                        } catch (_: Exception) {
+                            context.startActivity(
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.fromParts("package", context.packageName, null)
+                                }
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_urgent_channel_button")
+                ) {
+                    Icon(Icons.Default.NotificationsActive, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Urgent Wake Notification Channel Settings")
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { viewModel.captureDeepIdleDiagnosticSnapshot() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_capture_deep_idle_snapshot_button")
+                ) {
+                    Icon(Icons.Default.DeveloperMode, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Capture Deep-Idle Diagnostic Snapshot")
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = cs.outlineVariant)
+                Spacer(modifier = Modifier.height(10.dp))
+
                 Text(
-                    text = "Operational note: Keep the dedicated gateway phone powered on, unlocked at least once after reboot (for Android Keystore/DataStore Direct Boot unlock), and do not Force Stop the app.",
+                    text = if (restrictions.isXiaomiOrRedmi) {
+                        "Manual OEM Verification (Xiaomi / Redmi HyperOS — Not Queryable by Android API)"
+                    } else {
+                        "Manual Dedicated Device Verification"
+                    },
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = buildString {
+                        append("Keep phone connected to continuous AC/USB external power for 24/7 deep-idle reliability (charging prevents Android Deep Doze).\n")
+                        if (restrictions.isXiaomiOrRedmi) {
+                            append("1. App Info → Autostart / Background autostart: ENABLED (cannot be verified programmatically).\n")
+                            append("2. App Info → Battery saver: 'No restrictions' (never 'MIUI battery saver').\n")
+                            append("3. App Info → Restrict data usage / Background data: Allow Wi-Fi & Mobile data.\n")
+                            append("4. Security App → Boost speed / Lock apps: Lock Tukri SMS Gateway if HyperOS clears background apps; NEVER tap Force Stop.\n")
+                        } else {
+                            append("1. App Info → Battery: Set to 'Unrestricted'.\n")
+                            append("2. App Info → Mobile data & Wi-Fi: Enable 'Background data' and 'Unrestricted data usage'.\n")
+                            append("3. Never Force Stop the app (Force Stop suppresses FCM and WorkManager until next manual launch).\n")
+                        }
+                        append("5. Keep Google Play Services updated (>= 261200000) and unlock phone once after reboot.\n")
+                        append("Honest Platform Note: When unplugged in deep Doze, Android intentionally defers normal-priority FCM and WorkManager until Doze maintenance windows. Use continuous power and/or backend-coordinated high-priority FCM wake-ups with Urgent Wake Alerts enabled.")
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = cs.onSurfaceVariant
                 )
@@ -497,7 +706,12 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun PermissionStatusRow(label: String, granted: Boolean) {
+private fun PermissionStatusRow(
+    label: String,
+    granted: Boolean,
+    grantedText: String = "GRANTED",
+    deniedText: String = "DENIED"
+) {
     val cs = MaterialTheme.colorScheme
     Row(
         modifier = Modifier
@@ -509,7 +723,7 @@ private fun PermissionStatusRow(label: String, granted: Boolean) {
         Text(text = label, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
         Spacer(modifier = Modifier.width(8.dp))
         StatusPill(
-            text = if (granted) "GRANTED" else "DENIED",
+            text = if (granted) grantedText else deniedText,
             containerColor = if (granted) cs.primaryContainer else cs.errorContainer,
             contentColor = if (granted) cs.onPrimaryContainer else cs.onErrorContainer
         )
