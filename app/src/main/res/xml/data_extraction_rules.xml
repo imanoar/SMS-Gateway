@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="tukri_secure_credentials.xml" />
+        <exclude domain="database" path="tukri_sms_gateway.db" />
+        <exclude domain="database" path="tukri_sms_gateway.db-wal" />
+        <exclude domain="database" path="tukri_sms_gateway.db-shm" />
+        <exclude domain="file" path="datastore/" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="tukri_secure_credentials.xml" />
+        <exclude domain="database" path="tukri_sms_gateway.db" />
+        <exclude domain="database" path="tukri_sms_gateway.db-wal" />
+        <exclude domain="database" path="tukri_sms_gateway.db-shm" />
+    </device-transfer>
+</data-extraction-rules>

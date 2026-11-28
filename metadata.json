@@ -1,0 +1,6 @@
+{
+  "name": "Tukri SMS Gateway",
+  "description": "Administrator-operated production native Android SMS gateway (V2) with event-driven FCM and WorkManager background processing, dual-SIM SmsManager dispatch, and Cloudflare Workers API integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

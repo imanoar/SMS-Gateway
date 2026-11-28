@@ -1,0 +1,60 @@
+<resources>
+    <string name="app_name">Tukri SMS Gateway</string>
+
+    <!-- Production 5-Tab Navigation -->
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_sims">SIMs</string>
+    <string name="nav_history">History</string>
+    <string name="nav_diagnostics">Diagnostics</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Notification Channel -->
+    <string name="notification_channel_gateway_name">Gateway Alerts</string>
+    <string name="notification_channel_gateway_desc">Operational status and security alerts for the Tukri SMS Gateway.</string>
+
+    <!-- Dashboard -->
+    <string name="dashboard_title">Gateway Console</string>
+    <string name="dashboard_subtitle">Tukri Central SMS Gateway v2.0.0</string>
+    <string name="action_enable_gateway">Enable Gateway</string>
+    <string name="action_disable_gateway">Disable Gateway</string>
+    <string name="action_emergency_stop">Emergency Stop</string>
+    <string name="action_manual_sync">Sync Now</string>
+
+    <!-- Pairing & Backend -->
+    <string name="gateway_url_label">Backend Origin or API Base URL (HTTPS)</string>
+    <string name="gateway_url_placeholder">https://sms.tukri.bd</string>
+    <string name="gateway_device_name_label">Device Name</string>
+    <string name="gateway_pairing_code_label">Pairing Code</string>
+    <string name="action_test_connection">Test Connection</string>
+    <string name="action_pair_device">Pair Device</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_repair">Re-pair</string>
+
+    <!-- SIMs & Admin Utility -->
+    <string name="sims_title">SIM Management</string>
+    <string name="sims_subtitle">Explicit subscription selection, RF telemetry &amp; bundle cost</string>
+    <string name="admin_manual_sms_title">Admin Manual SMS Utility</string>
+    <string name="admin_manual_sms_subtitle">Administrator-only real SMS verification outside remote job processing</string>
+    <string name="playground_recipient_label">Bangladeshi Mobile Number</string>
+    <string name="playground_recipient_hint">017XXXXXXXX or +88017XXXXXXXX</string>
+    <string name="playground_message_label">SMS Message (English / বাংলা)</string>
+    <string name="playground_confirm_real_title">Confirm Real Telecom SMS</string>
+    <string name="playground_confirm_real_body">Review recipient, SIM, message, and segment count carefully before submitting to the cellular network.</string>
+    <string name="playground_confirm_auth_checkbox">I confirm I am authorized to send this SMS to this recipient.</string>
+    <string name="action_confirm_send">Confirm and Send</string>
+    <string name="action_cancel">Cancel</string>
+
+    <!-- History -->
+    <string name="history_title">SMS History</string>
+    <string name="history_tab_remote">Remote Jobs</string>
+    <string name="history_tab_local">Admin Manual</string>
+    <string name="history_search_hint">Search job ID, masked number, or error…</string>
+    <string name="history_empty_remote">No remote gateway jobs processed yet.</string>
+    <string name="history_empty_local">No administrator manual SMS dispatches yet.</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Gateway Settings</string>
+    <string name="settings_subtitle">Backend, push registration, permissions &amp; security</string>
+    <string name="restricted_settings_title">Restricted Permission Guidance (Android 13+)</string>
+    <string name="restricted_settings_body">If Android blocks SEND_SMS for sideloaded APKs: Open System Settings → Apps → Tukri SMS Gateway → tap the 3-dot menu (⋮) → select \"Allow restricted settings\", then return here to grant SMS permission.</string>
+</resources>
