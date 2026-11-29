@@ -137,8 +137,8 @@ class WorkManagerGatewayScheduler(
                 activeRunning != null -> ExistingWorkPolicy.APPEND_OR_REPLACE
                 // Break immediately out of blocked, failed, cancelled, or backoff-delayed chains
                 replaceExisting || blockedOrDelayed || priorFailedOrCancelled -> ExistingWorkPolicy.REPLACE
-                // Push or Operator wake-up replaces a stale enqueued non-urgent work to execute immediately
-                activeEnqueued != null && (reason == SyncReason.PUSH || reason == SyncReason.OPERATOR) ->
+                // Push, Network, or Operator wake-up replaces a stale enqueued non-urgent work to execute immediately
+                activeEnqueued != null && (reason == SyncReason.PUSH || reason == SyncReason.NETWORK || reason == SyncReason.OPERATOR) ->
                     ExistingWorkPolicy.REPLACE
                 activeEnqueued != null -> ExistingWorkPolicy.KEEP
                 else -> ExistingWorkPolicy.REPLACE

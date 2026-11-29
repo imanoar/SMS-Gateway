@@ -11,6 +11,9 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.TukriGatewayApp
 import com.example.diagnostics.DiagnosticSeverity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
 /**
@@ -29,30 +32,36 @@ class EventSyncWorker(
         val shortId = id.toString().take(8)
         val attempt = runAttemptCount + 1
 
-        coordinator.ensureStartupRestored()
+        return try {
+            coordinator.ensureStartupRestored()
 
-        diagnostics.logService(
-            title = "WORK_STARTED",
-            summary = "EventSyncWorker started (id=$shortId, state=RUNNING, attempt=$attempt) uploading pending remote SMS events."
-        )
-
-        val uploaded = coordinator.flushPendingRemoteEvents()
-        val remaining = app.container.messageRepository.getPendingRemoteEvents()
-
-        return if (remaining.isEmpty()) {
             diagnostics.logService(
-                title = "EventSyncWorker Complete",
-                summary = "Uploaded $uploaded pending event(s); event queue is empty.",
-                severity = DiagnosticSeverity.INFO
+                title = "WORK_STARTED",
+                summary = "EventSyncWorker started (id=$shortId, state=RUNNING, attempt=$attempt) uploading pending remote SMS events."
             )
-            Result.success()
-        } else {
-            diagnostics.logService(
-                title = "WORK_BLOCKED_OR_DELAYED",
-                summary = "EventSyncWorker id=$shortId attempt=$attempt deferred: uploaded $uploaded; ${remaining.size} retryable event(s) pending.",
-                severity = DiagnosticSeverity.WARN
-            )
-            Result.retry()
+
+            val uploaded = coordinator.flushPendingRemoteEvents()
+            val remaining = app.container.messageRepository.getPendingRemoteEvents()
+
+            if (remaining.isEmpty()) {
+                diagnostics.logService(
+                    title = "EventSyncWorker Complete",
+                    summary = "Uploaded $uploaded pending event(s); event queue is empty.",
+                    severity = DiagnosticSeverity.INFO
+                )
+                Result.success()
+            } else {
+                diagnostics.logService(
+                    title = "WORK_BLOCKED_OR_DELAYED",
+                    summary = "EventSyncWorker id=$shortId attempt=$attempt deferred: uploaded $uploaded; ${remaining.size} retryable event(s) pending.",
+                    severity = DiagnosticSeverity.WARN
+                )
+                Result.retry()
+            }
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                diagnostics.flushToDisk()
+            }
         }
     }
 

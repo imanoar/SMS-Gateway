@@ -176,9 +176,11 @@ object GatewayNotificationHelper {
             )
             return UrgentNotificationPostResult.Blocked(reason)
         }
-        if (!readiness.channelEnabled) {
-            val reason = "Notification channel '$CHANNEL_URGENT_GATEWAY_WAKE' importance is below IMPORTANCE_HIGH " +
-                "(importance=${readiness.channelImportance ?: -1}). FCM may deprioritize high-priority wake-ups."
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            readiness.channelImportance == NotificationManager.IMPORTANCE_NONE
+        ) {
+            val reason = "Notification channel '$CHANNEL_URGENT_GATEWAY_WAKE' is disabled " +
+                "(IMPORTANCE_NONE). FCM may deprioritize high-priority wake-ups."
             diagnosticLogStore?.logPush(
                 title = "URGENT_NOTIFICATION_BLOCKED",
                 summary = reason,

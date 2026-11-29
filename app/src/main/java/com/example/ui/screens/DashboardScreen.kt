@@ -429,7 +429,7 @@ fun DashboardScreen(
                             message = if (restrictions.isXiaomiOrRedmi) {
                                 "Detected ${restrictions.deviceSummary}. On HyperOS/MIUI, set App Battery Saver to 'No restrictions' and enable Background Autostart in Setup for reliable background sync."
                             } else {
-                                "Disable battery optimization for Tukri SMS Gateway in Setup so Doze/OEM policies do not defer background sync."
+                                "Disable battery optimization for Tukri SMS in Setup so Doze/OEM policies do not defer background sync."
                             }
                         )
                     } else if (restrictions.isXiaomiOrRedmi && !restrictions.isBackgroundRestricted) {

@@ -195,8 +195,8 @@ class GatewayV203DeepIdleAndUrgentFcmTest {
 
     @Test
     fun deepIdleDiagnosticSnapshot_capturesAllObservableFieldsAndPersistsSanitized() = runTest {
-        assertEquals("2.0.4", BuildConfig.VERSION_NAME)
-        assertEquals(8, BuildConfig.VERSION_CODE)
+        assertEquals("2.0.5", BuildConfig.VERSION_NAME)
+        assertEquals(9, BuildConfig.VERSION_CODE)
 
         val snap = coordinator.captureDeepIdleDiagnosticSnapshot()
         assertTrue(snap.isDeviceIdleMode)

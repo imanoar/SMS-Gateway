@@ -8,6 +8,9 @@ import com.example.TukriGatewayApp
 import com.example.diagnostics.DiagnosticSeverity
 import com.example.domain.SyncReason
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 
 /**
  * Primary event-driven background worker for Tukri SMS Gateway V2.0.2.
@@ -104,6 +107,11 @@ class GatewaySyncWorker(
                 payload = app.container.telemetryProvider.refresh().deepIdleSnapshot.toSanitizedDiagnosticSummary()
             )
             throw cancel
+        } finally {
+            coordinator.onWorkerExited()
+            withContext(NonCancellable + Dispatchers.IO) {
+                diagnostics.flushToDisk()
+            }
         }
     }
 

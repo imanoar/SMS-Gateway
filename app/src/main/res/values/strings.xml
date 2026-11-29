@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Tukri SMS Gateway</string>
+    <string name="app_name">Tukri SMS</string>
 
     <!-- Production 5-Tab Navigation -->
     <string name="nav_dashboard">Dashboard</string>
@@ -62,5 +62,5 @@
     <string name="settings_title">Gateway Settings</string>
     <string name="settings_subtitle">Backend, push registration, permissions &amp; security</string>
     <string name="restricted_settings_title">Restricted Permission Guidance (Android 13+)</string>
-    <string name="restricted_settings_body">If Android blocks SEND_SMS for sideloaded APKs: Open System Settings → Apps → Tukri SMS Gateway → tap the 3-dot menu (⋮) → select \"Allow restricted settings\", then return here to grant SMS permission.</string>
+    <string name="restricted_settings_body">If Android blocks SEND_SMS for sideloaded APKs: Open System Settings → Apps → Tukri SMS → tap the 3-dot menu (⋮) → select \"Allow restricted settings\", then return here to grant SMS permission.</string>
 </resources>

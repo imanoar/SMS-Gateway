@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.0.5] (versionCode 9)
+
+### Fixes
+- **Sync Diagnostics Field Names & `urgentAlertsReady` (`F1`)**: Aligned `SyncDiagnosticsDto` JSON keys with the backend contract (`sdkInt`, `deviceIdle`, `batteryOptimizationIgnored`, `dataSaverRestricted`, `notificationsPermitted`) and added `urgentAlertsReady` computed from notification permission, in-app urgent alerts toggle, and urgent channel `IMPORTANCE_HIGH` readiness.
+- **Non-Blocking Push/Network Backoff Recovery (`F2`)**: `PUSH` and `NETWORK` enqueues now use `ExistingWorkPolicy.REPLACE` when no sync cycle or worker is running (breaking out of WorkManager retry backoff immediately without blocking the FCM thread), and `APPEND_OR_REPLACE` only while a cycle is actively running.
+- **Urgent Wake Notification Posting Below HIGH (`F3`)**: `GatewayNotificationHelper` now blocks `notify()` only when app notifications are disabled or the channel is `IMPORTANCE_NONE`, continuing to post masked notifications at lower importances (such as `IMPORTANCE_DEFAULT`) to prevent FCM deprioritization while keeping `IMPORTANCE_HIGH` for readiness reporting.
+- **Keystore Decrypt Failure Retry in Sync (`F4`)**: `GatewayCoordinator.runSyncCycle()` now checks `loadCredentialsDetailed()` and returns a `TransientFailure` on `DecryptFailed` so `GatewaySyncWorker` returns `Result.retry()`, keeping the pending wake and paired state intact instead of skipping or reporting unpaired.
+- **Diagnostic Disk Persistence Under Burst Load (`F5`)**: `DiagnosticLogStore` now schedules disk writes at most 2 seconds after the *first* unsaved entry instead of resetting on every log, and `TukriFirebaseMessagingService`, `GatewaySyncWorker`, and `EventSyncWorker` call `flushToDisk()` off the main thread on completion.
+- **CDMA Delivery Report Status Bits (`F6`)**: Fixed 3GPP2 status extraction in `DeliveryReportParser` to read `errorClass = (status ushr 24) and 0x03` (`0` delivered, `1`/`2` pending, `3` failed).
+
 ## [2.0.4] (versionCode 8)
 
 ### Reliability & Core Gateway Fixes

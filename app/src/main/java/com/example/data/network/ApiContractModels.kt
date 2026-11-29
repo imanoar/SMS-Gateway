@@ -1,5 +1,6 @@
 package com.example.data.network
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /**
@@ -64,16 +65,17 @@ data class PushRegistrationResponseData(
 // B. POST /api/v1/devices/sync (Combined Gateway Sync & Claim)
 @Serializable
 data class SyncDiagnosticsDto(
-    val androidSdk: Int,
-    val doze: Boolean,
+    @SerialName("sdkInt") val androidSdk: Int,
+    @SerialName("deviceIdle") val doze: Boolean,
     val powerSave: Boolean,
-    val batteryOptExempt: Boolean,
+    @SerialName("batteryOptimizationIgnored") val batteryOptExempt: Boolean,
     val backgroundRestricted: Boolean,
-    val dataSaver: Boolean,
+    @SerialName("dataSaverRestricted") val dataSaver: Boolean,
     val standbyBucket: Int?,
     val charging: String?,
-    val notificationsEnabled: Boolean,
+    @SerialName("notificationsPermitted") val notificationsEnabled: Boolean,
     val urgentAlertsEnabled: Boolean,
+    val urgentAlertsReady: Boolean,
     val urgentChannelImportance: Int?,
     val playServicesVersion: Long?,
     val deprioritizedCount: Int,

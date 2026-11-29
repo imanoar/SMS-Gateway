@@ -333,9 +333,15 @@ class DiagnosticLogStore(
             return
         }
         synchronized(persistLock) {
-            pendingPersistTask?.cancel(false)
+            val existing = pendingPersistTask
+            if (existing != null && !existing.isDone && !existing.isCancelled) {
+                return
+            }
             pendingPersistTask = persistExecutor.schedule(
                 {
+                    synchronized(persistLock) {
+                        pendingPersistTask = null
+                    }
                     val snapshot = synchronized(ringLock) { mainEntries.toList() }
                     persistEntriesSafe(snapshot)
                 },

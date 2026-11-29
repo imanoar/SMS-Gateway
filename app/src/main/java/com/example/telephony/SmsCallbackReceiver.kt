@@ -52,13 +52,13 @@ object DeliveryReportParser {
         format: String?
     ): DeliveryReportOutcome {
         if (is3gpp2) {
-            // 3GPP2 status encodes errorClass in upper bits (0=no error, 2=temporary, 3=permanent)
-            val errorClass = (rawStatus shr 16) and 0xFF
-            val statusCode = rawStatus and 0xFF
-            return when {
-                rawStatus == 0 -> DeliveryReportOutcome.Delivered(tpStatus = 0, format = format)
-                errorClass == 2 -> DeliveryReportOutcome.Pending(tpStatus = statusCode, format = format)
-                else -> DeliveryReportOutcome.PermanentFailure(tpStatus = statusCode, format = format)
+            // 3GPP2 SmsMessage.getStatus() returns ((errorClass << 8) | msgStatus) << 16
+            val errorClass = (rawStatus ushr 24) and 0x03
+            val msgStatus = (rawStatus ushr 16) and 0xFF
+            return when (errorClass) {
+                0 -> DeliveryReportOutcome.Delivered(tpStatus = msgStatus, format = format)
+                1, 2 -> DeliveryReportOutcome.Pending(tpStatus = msgStatus, format = format)
+                else -> DeliveryReportOutcome.PermanentFailure(tpStatus = msgStatus, format = format)
             }
         }
         val tpStatus = rawStatus and 0xFF

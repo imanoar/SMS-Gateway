@@ -37,6 +37,7 @@ class TukriFirebaseMessagingService : FirebaseMessagingService() {
             app.container.pushRegistrationManager.onFcmInstallationUnregistered(installationId)
             app.container.pushRegistrationManager.syncRegistrationIfNeeded(force = true, forceRefreshFcm = true)
             app.container.gatewayCoordinator.onFcmUnregisteredRecovery()
+            app.container.diagnosticLogStore.flushToDisk()
         }
     }
 
@@ -54,6 +55,9 @@ class TukriFirebaseMessagingService : FirebaseMessagingService() {
             severity = DiagnosticSeverity.WARN,
             payload = env.toSanitizedDiagnosticSummary()
         )
+        runBlocking(Dispatchers.IO) {
+            app.container.diagnosticLogStore.flushToDisk()
+        }
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
@@ -154,6 +158,9 @@ class TukriFirebaseMessagingService : FirebaseMessagingService() {
                     )
                 }
             }
+        }
+        runBlocking(Dispatchers.IO) {
+            diagnostics.flushToDisk()
         }
     }
 

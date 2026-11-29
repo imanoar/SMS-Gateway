@@ -17,8 +17,8 @@ android {
     applicationId = "bd.tukri.smsgateway.prototype"
     minSdk = 26
     targetSdk = 36
-    versionCode = 8
-    versionName = "2.0.4"
+    versionCode = 9
+    versionName = "2.0.5"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

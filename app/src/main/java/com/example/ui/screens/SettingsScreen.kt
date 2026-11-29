@@ -622,7 +622,7 @@ fun SettingsScreen(
                             append("1. App Info → Autostart / Background autostart: ENABLED (cannot be verified programmatically).\n")
                             append("2. App Info → Battery saver: 'No restrictions' (never 'MIUI battery saver').\n")
                             append("3. App Info → Restrict data usage / Background data: Allow Wi-Fi & Mobile data.\n")
-                            append("4. Security App → Boost speed / Lock apps: Lock Tukri SMS Gateway if HyperOS clears background apps; NEVER tap Force Stop.\n")
+                            append("4. Security App → Boost speed / Lock apps: Lock Tukri SMS if HyperOS clears background apps; NEVER tap Force Stop.\n")
                         } else {
                             append("1. App Info → Battery: Set to 'Unrestricted'.\n")
                             append("2. App Info → Mobile data & Wi-Fi: Enable 'Background data' and 'Unrestricted data usage'.\n")
@@ -837,7 +837,7 @@ fun SettingsScreen(
             ) {
                 Text(
                     text = buildString {
-                        append("App Name      : Tukri SMS Gateway\n")
+                        append("App Name      : Tukri SMS\n")
                         append("Application ID: ${SafetyLimits.EXPECTED_ANDROID_PACKAGE}\n")
                         append("Version       : ${BuildConfig.VERSION_NAME} (versionCode ${BuildConfig.VERSION_CODE})\n")
                         append("Firebase Proj : ${SafetyLimits.EXPECTED_FIREBASE_PROJECT_ID} (#${SafetyLimits.EXPECTED_FIREBASE_PROJECT_NUMBER})\n")

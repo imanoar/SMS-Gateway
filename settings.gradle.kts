@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Tukri SMS Gateway"
+rootProject.name = "Tukri SMS"
 
 include(":app")
