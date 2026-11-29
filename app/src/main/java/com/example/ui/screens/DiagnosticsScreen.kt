@@ -49,6 +49,7 @@ import com.example.diagnostics.DiagnosticLogEntry
 import com.example.diagnostics.DiagnosticSeverity
 import com.example.ui.GatewayViewModel
 import com.example.ui.components.StatusPill
+import com.example.ui.components.WarningBanner
 import com.example.ui.components.formatTimeOnly
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalGatewayColors
@@ -64,6 +65,11 @@ fun DiagnosticsScreen(
     modifier: Modifier = Modifier
 ) {
     val liveLogs by viewModel.diagnosticLogs.collectAsStateWithLifecycle()
+    val session by viewModel.sessionStatus.collectAsStateWithLifecycle()
+    val workerHealth = session.workerHealth
+    val lastDeprioritizedAt = workerHealth.lastDeprioritizedAtEpochMs
+    val deprioritizedRecently = lastDeprioritizedAt != null &&
+        (System.currentTimeMillis() - lastDeprioritizedAt) <= 24L * 60L * 60L * 1000L
 
     var isPaused by rememberSaveable { mutableStateOf(false) }
     var frozenLogs by remember { mutableStateOf<List<DiagnosticLogEntry>>(emptyList()) }
@@ -160,6 +166,24 @@ fun DiagnosticsScreen(
                     color = cs.onPrimaryContainer
                 )
             }
+        }
+
+        if (deprioritizedRecently || workerHealth.deprioritizedCount > 0) {
+            Spacer(modifier = Modifier.height(8.dp))
+            WarningBanner(
+                title = if (deprioritizedRecently) {
+                    "FCM Deprioritized in Last 24h (${workerHealth.deprioritizedCount} total)"
+                } else {
+                    "Historical FCM Deprioritization (${workerHealth.deprioritizedCount} total)"
+                },
+                message = buildString {
+                    append("Last downgraded at ${lastDeprioritizedAt?.let { formatTimeOnly(it) } ?: "unknown"} ")
+                    append("(${workerHealth.lastFcmOriginalPriority ?: "HIGH"} → ${workerHealth.lastFcmDeliveredPriority ?: "NORMAL"}). ")
+                    append("Ensure Notifications, Urgent Alerts, and Urgent Channel >= HIGH are enabled in Settings.")
+                },
+                isError = deprioritizedRecently,
+                modifier = Modifier.testTag("diagnostics_fcm_deprioritized_banner")
+            )
         }
 
         Spacer(modifier = Modifier.height(10.dp))

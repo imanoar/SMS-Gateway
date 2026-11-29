@@ -27,22 +27,27 @@ data class NotificationReadiness(
 
 sealed interface UrgentNotificationPostResult {
     data object Posted : UrgentNotificationPostResult
-    data object CoalescedByCooldown : UrgentNotificationPostResult
+    data object PostedSilent : UrgentNotificationPostResult
     data class Blocked(val reason: String) : UrgentNotificationPostResult
+
+    val isPosted: Boolean
+        get() = this is Posted || this is PostedSilent
 }
 
 /**
  * Manages the dedicated Urgent Operational Notification channel for high-priority FCM wake-ups.
  *
- * Official Firebase / Android Doze Compliance:
+ * Official Firebase / Android Doze Compliance (V2.0.4):
  * - High-priority FCM messages (`android.priority = "high"`) wake devices from Android Doze and
  *   grant temporary expedited WorkManager eligibility, ONLY IF the app displays a genuine
  *   user-visible notification upon receipt. Otherwise FCM automatically deprioritizes future
  *   messages to normal priority over a 7-day rolling window.
+ * - ALWAYS calls `notify()` for every HIGH wake so FCM never sees a silent HIGH message.
+ * - Throttles ONLY sound/vibration via `setSilent(true)` within the 30-second cooldown window.
+ * - Channel counts as ready ONLY when importance >= `IMPORTANCE_HIGH`.
  * - Notifications posted here are strictly masked operator alerts: they NEVER contain customer
  *   phone numbers, SMS text, OTPs, credentials, or raw FIDs.
  * - Background SMS dispatch NEVER waits for the operator to tap the notification.
- * - Coalesced onto a single stable notification ID with a 30-second alert cooldown to prevent spam.
  */
 object GatewayNotificationHelper {
 
@@ -50,7 +55,7 @@ object GatewayNotificationHelper {
     const val NOTIFICATION_ID_URGENT_WAKE = 2003
     private const val URGENT_NOTIFICATION_COOLDOWN_MS = 30_000L
 
-    private val lastPostedEpochMs = AtomicLong(0L)
+    private val lastAlertedEpochMs = AtomicLong(0L)
 
     fun ensureChannelsCreated(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -97,9 +102,11 @@ object GatewayNotificationHelper {
         val nm = context.getSystemService(NotificationManager::class.java)
         val channel = nm?.getNotificationChannel(CHANNEL_URGENT_GATEWAY_WAKE)
         val importance = channel?.importance
+        // Channel counts as ready ONLY when importance >= IMPORTANCE_HIGH
         val channelEnabled = appNotificationsEnabled &&
             channel != null &&
-            importance != NotificationManager.IMPORTANCE_NONE
+            importance != null &&
+            importance >= NotificationManager.IMPORTANCE_HIGH
         return NotificationReadiness(
             notificationsEnabled = appNotificationsEnabled,
             channelExists = channel != null,
@@ -115,6 +122,48 @@ object GatewayNotificationHelper {
         diagnosticLogStore: DiagnosticLogStore? = null,
         clock: () -> Long = { System.currentTimeMillis() }
     ): UrgentNotificationPostResult {
+        val contentText = if (jobHintCount != null && jobHintCount > 0) {
+            "Processing authorized remote SMS queue in background (hint: $jobHintCount pending)."
+        } else {
+            context.getString(R.string.urgent_wake_notification_body)
+        }
+        return postMaskedHighWakeNotificationInternal(
+            context = context,
+            title = context.getString(R.string.urgent_wake_notification_title),
+            contentText = contentText,
+            diagnosticLogStore = diagnosticLogStore,
+            clock = clock
+        )
+    }
+
+    /**
+     * Posts a minimal masked notification when a HIGH wake arrives while the gateway is disabled,
+     * unpaired, or the urgent-alerts toggle is off, so FCM still observes a visible notification
+     * and does not deprioritize future messages.
+     */
+    @SuppressLint("MissingPermission")
+    fun postDisabledGatewayHighWakeNotification(
+        context: Context,
+        diagnosticLogStore: DiagnosticLogStore? = null,
+        clock: () -> Long = { System.currentTimeMillis() }
+    ): UrgentNotificationPostResult {
+        return postMaskedHighWakeNotificationInternal(
+            context = context,
+            title = context.getString(R.string.urgent_wake_disabled_title),
+            contentText = context.getString(R.string.urgent_wake_disabled_body),
+            diagnosticLogStore = diagnosticLogStore,
+            clock = clock
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun postMaskedHighWakeNotificationInternal(
+        context: Context,
+        title: String,
+        contentText: String,
+        diagnosticLogStore: DiagnosticLogStore?,
+        clock: () -> Long
+    ): UrgentNotificationPostResult {
         ensureChannelsCreated(context)
         val readiness = inspectReadiness(context)
         if (!readiness.notificationsEnabled) {
@@ -128,7 +177,7 @@ object GatewayNotificationHelper {
             return UrgentNotificationPostResult.Blocked(reason)
         }
         if (!readiness.channelEnabled) {
-            val reason = "Notification channel '$CHANNEL_URGENT_GATEWAY_WAKE' is disabled " +
+            val reason = "Notification channel '$CHANNEL_URGENT_GATEWAY_WAKE' importance is below IMPORTANCE_HIGH " +
                 "(importance=${readiness.channelImportance ?: -1}). FCM may deprioritize high-priority wake-ups."
             diagnosticLogStore?.logPush(
                 title = "URGENT_NOTIFICATION_BLOCKED",
@@ -139,16 +188,12 @@ object GatewayNotificationHelper {
         }
 
         val now = clock()
-        val prev = lastPostedEpochMs.get()
-        if (prev > 0L && (now - prev) < URGENT_NOTIFICATION_COOLDOWN_MS) {
-            diagnosticLogStore?.logPush(
-                title = "URGENT_NOTIFICATION_COALESCED",
-                summary = "Coalesced urgent wake alert within ${URGENT_NOTIFICATION_COOLDOWN_MS / 1000}s rate-limit window."
-            )
-            return UrgentNotificationPostResult.CoalescedByCooldown
-        }
-        if (!lastPostedEpochMs.compareAndSet(prev, now)) {
-            return UrgentNotificationPostResult.CoalescedByCooldown
+        val prev = lastAlertedEpochMs.get()
+        val withinCooldown = prev > 0L && (now - prev) < URGENT_NOTIFICATION_COOLDOWN_MS
+        val silent = if (withinCooldown) {
+            true
+        } else {
+            !lastAlertedEpochMs.compareAndSet(prev, now)
         }
 
         val launchIntent = Intent(context, MainActivity::class.java).apply {
@@ -161,20 +206,15 @@ object GatewayNotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val contentText = if (jobHintCount != null && jobHintCount > 0) {
-            "Processing authorized remote SMS queue in background (hint: $jobHintCount pending)."
-        } else {
-            context.getString(R.string.urgent_wake_notification_body)
-        }
-
         val notification = NotificationCompat.Builder(context, CHANNEL_URGENT_GATEWAY_WAKE)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle(context.getString(R.string.urgent_wake_notification_title))
+            .setContentTitle(title)
             .setContentText(contentText)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
+            .setSilent(silent)
             .setContentIntent(pendingIntent)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .build()
@@ -182,10 +222,14 @@ object GatewayNotificationHelper {
         return try {
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID_URGENT_WAKE, notification)
             diagnosticLogStore?.logPush(
-                title = "URGENT_NOTIFICATION_POSTED",
-                summary = "Posted masked operator alert on channel $CHANNEL_URGENT_GATEWAY_WAKE (zero customer PII)."
+                title = if (silent) "URGENT_NOTIFICATION_POSTED_SILENT" else "URGENT_NOTIFICATION_POSTED",
+                summary = if (silent) {
+                    "Posted silent masked operator alert within ${URGENT_NOTIFICATION_COOLDOWN_MS / 1000}s alert cooldown (notify() always invoked)."
+                } else {
+                    "Posted masked operator alert on channel $CHANNEL_URGENT_GATEWAY_WAKE (zero customer PII)."
+                }
             )
-            UrgentNotificationPostResult.Posted
+            if (silent) UrgentNotificationPostResult.PostedSilent else UrgentNotificationPostResult.Posted
         } catch (e: SecurityException) {
             val reason = "SecurityException posting urgent wake notification: ${e.message ?: "permission denied"}"
             diagnosticLogStore?.logPush(
@@ -206,6 +250,6 @@ object GatewayNotificationHelper {
     }
 
     internal fun resetCooldownForTest() {
-        lastPostedEpochMs.set(0L)
+        lastAlertedEpochMs.set(0L)
     }
 }

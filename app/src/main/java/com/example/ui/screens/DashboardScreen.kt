@@ -57,6 +57,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
 import com.example.R
 import com.example.domain.BackendConnectionState
 import com.example.domain.PushRegistrationState
@@ -149,7 +150,7 @@ fun DashboardScreen(
                                 text = if (creds != null) {
                                     "${creds!!.deviceName} • ID ${creds!!.deviceId.take(8)}…"
                                 } else {
-                                    "Unpaired • v${SafetyLimits.APP_VERSION}"
+                                    "Unpaired • v${BuildConfig.VERSION_NAME}"
                                 },
                                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                                 color = cs.onSurfaceVariant
@@ -356,21 +357,25 @@ fun DashboardScreen(
         // Platform / OEM Background Restriction & Deep-Idle Warnings (V2.0.3)
         val restrictions = telemetry.platformRestrictions
         val deepIdle = telemetry.deepIdleSnapshot
+        val lastDeprioAt = session.workerHealth.lastDeprioritizedAtEpochMs
+        val deprioritizedWithin24h = lastDeprioAt != null &&
+            (System.currentTimeMillis() - lastDeprioAt) <= 24L * 60L * 60L * 1000L
         val hasPlatformRestrictionWarning = restrictions.isBackgroundRestricted ||
             restrictions.isDataSaverRestricting ||
             !restrictions.playServicesSupportsFid ||
             !telemetry.isBatteryOptimizationIgnored ||
             deepIdle.isPowerSaveMode ||
             session.workerHealth.lastFcmDeprioritized ||
+            deprioritizedWithin24h ||
             (settings.dedicatedDeviceMode && !deepIdle.isCharging) ||
             (settings.urgentWakeNotificationsEnabled && !deepIdle.urgentChannelEnabled)
         if (session.gatewayEnabled && (hasPlatformRestrictionWarning || restrictions.isXiaomiOrRedmi)) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (session.workerHealth.lastFcmDeprioritized) {
+                    if (session.workerHealth.lastFcmDeprioritized || deprioritizedWithin24h) {
                         WarningBanner(
-                            title = "FCM High-Priority Message Deprioritized",
-                            message = "Google Play Services downgraded a HIGH-priority wake-up to ${session.workerHealth.lastFcmDeliveredPriority ?: "NORMAL"}. Verify Notification Permission and Urgent Wake Channel are enabled in Setup.",
+                            title = "FCM High-Priority Message Deprioritized (${session.workerHealth.deprioritizedCount}x)",
+                            message = "Google Play Services downgraded a HIGH-priority wake-up to ${session.workerHealth.lastFcmDeliveredPriority ?: "NORMAL"}. Verify Notification Permission and Urgent Wake Channel (>= HIGH) in Setup.",
                             isError = true
                         )
                     }

@@ -139,6 +139,8 @@ fun MessageStatusBadge(status: MessageStatus, modifier: Modifier = Modifier) {
             cs.tertiaryContainer to cs.onTertiaryContainer
         MessageStatus.FAILED, MessageStatus.EXPIRED, MessageStatus.CANCELLED ->
             cs.errorContainer to cs.onErrorContainer
+        MessageStatus.RELEASED ->
+            cs.surfaceVariant to cs.onSurfaceVariant
         MessageStatus.UNKNOWN ->
             semantic.warning.copy(alpha = 0.18f) to semantic.warning
     }

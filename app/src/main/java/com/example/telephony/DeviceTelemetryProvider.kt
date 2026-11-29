@@ -47,7 +47,8 @@ interface TelemetryProvider {
  */
 class AndroidDeviceTelemetryProvider(
     private val context: Context,
-    private val diagnosticLogStore: DiagnosticLogStore? = null
+    private val diagnosticLogStore: DiagnosticLogStore? = null,
+    private val clock: () -> Long = { System.currentTimeMillis() }
 ) : TelemetryProvider {
 
     private var monitoredSubscriptionId: Int? = null
@@ -57,6 +58,12 @@ class AndroidDeviceTelemetryProvider(
     private var monitoredTm: TelephonyManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var monitoringStarted = false
+    private var lastLoggedSignalLevel: Int? = null
+    private var lastSignalLogEpochMs: Long = 0L
+
+    private val telephonyCallbackExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "tukri-telephony-cb").apply { isDaemon = true }
+    }
 
     private val _telemetryFlow = MutableStateFlow(captureTelemetry())
     override val telemetryFlow: StateFlow<DeviceTelemetry> = _telemetryFlow.asStateFlow()
@@ -105,31 +112,38 @@ class AndroidDeviceTelemetryProvider(
                         latestCallbackSignal = signalStrength
                         val updated = refresh()
                         val sig = updated.signalStrength
-                        val simContext = sig.forSimLabel ?: subId?.let { "subId=$it" } ?: "default subscription"
-                        diagnosticLogStore?.logTelephony(
-                            title = "Signal Strength Update ($simContext)",
-                            summary = "Level ${sig.level}/4 • ${sig.dbm?.let { "$it dBm" } ?: "dBm N/A"} • ${sig.asu?.let { "ASU $it" } ?: "ASU N/A"} (${sig.qualityLabel}) — advisory only",
-                            severity = if (sig.isUnstable) DiagnosticSeverity.WARN else DiagnosticSeverity.INFO
-                        )
+                        val now = clock()
+                        val shouldLog = lastLoggedSignalLevel == null ||
+                            (sig.level != lastLoggedSignalLevel && (now - lastSignalLogEpochMs) >= SIGNAL_LOG_MIN_INTERVAL_MS)
+                        if (shouldLog) {
+                            lastLoggedSignalLevel = sig.level
+                            lastSignalLogEpochMs = now
+                            val simContext = sig.forSimLabel ?: subId?.let { "subId=$it" } ?: "default subscription"
+                            diagnosticLogStore?.logTelemetry(
+                                title = "Signal Strength Update ($simContext)",
+                                summary = "Level ${sig.level}/4 • ${sig.dbm?.let { "$it dBm" } ?: "dBm N/A"} • ${sig.asu?.let { "ASU $it" } ?: "ASU N/A"} (${sig.qualityLabel}) — advisory only",
+                                severity = if (sig.isUnstable) DiagnosticSeverity.WARN else DiagnosticSeverity.INFO
+                            )
+                        }
                     }
 
                     override fun onDataConnectionStateChanged(state: Int, networkType: Int) {
                         latestCallbackDataState = state
                         val updated = refresh()
-                        diagnosticLogStore?.logTelephony(
+                        diagnosticLogStore?.logTelemetry(
                             title = "Mobile Data State Changed",
                             summary = updated.mobileDataState.label,
                             severity = if (updated.mobileDataState.isUnstable) DiagnosticSeverity.WARN else DiagnosticSeverity.INFO
                         )
                     }
                 }
-                targetTm.registerTelephonyCallback(context.mainExecutor, cb)
+                targetTm.registerTelephonyCallback(telephonyCallbackExecutor, cb)
                 telephonyCallback = cb
                 monitoredTm = targetTm
                 monitoringStarted = true
                 diagnosticLogStore?.logTelephony(
                     title = "Telephony Monitoring Active",
-                    summary = "Registered TelephonyCallback on ${subId?.let { "subId=$it" } ?: "default subscription"} for signal & data state."
+                    summary = "Registered TelephonyCallback on background executor (${subId?.let { "subId=$it" } ?: "default subscription"}) for signal & data state."
                 )
             } catch (e: SecurityException) {
                 diagnosticLogStore?.logTelephony(
@@ -268,8 +282,9 @@ class AndroidDeviceTelemetryProvider(
         }
         val platformRestrictions = readPlatformRestrictions()
         val (standbyBucket, standbyLabel) = readAppStandbyBucket()
-        val (isCharging, chargingSourceLabel) = readChargingStatus()
+        val (isCharging, chargingSourceLabel, chargingWireValue) = readChargingStatus()
         val notifReadiness = GatewayNotificationHelper.inspectReadiness(context)
+        val lastExitReason = readLastProcessExitReason()
 
         val deepIdleSnapshot = DeepIdleEnvironmentSnapshot(
             isDeviceIdleMode = isDeviceIdleMode,
@@ -281,6 +296,7 @@ class AndroidDeviceTelemetryProvider(
             appStandbyBucketLabel = standbyLabel,
             isCharging = isCharging,
             chargingSourceLabel = chargingSourceLabel,
+            chargingWireValue = chargingWireValue,
             internetConnected = internetConnected,
             networkValidated = hasValidatedNet,
             networkType = networkType,
@@ -289,7 +305,8 @@ class AndroidDeviceTelemetryProvider(
             playServicesSupportsFid = platformRestrictions.playServicesSupportsFid,
             notificationsEnabled = notifReadiness.notificationsEnabled,
             urgentChannelEnabled = notifReadiness.channelEnabled,
-            urgentChannelImportance = notifReadiness.channelImportance
+            urgentChannelImportance = notifReadiness.channelImportance,
+            lastExitReason = lastExitReason
         )
 
         val unstableWarning = buildNetworkUnstableWarning(
@@ -602,7 +619,7 @@ class AndroidDeviceTelemetryProvider(
         return if (pct in 0..100) pct else 100
     }
 
-    private fun readChargingStatus(): Pair<Boolean, String> {
+    private fun readChargingStatus(): Triple<Boolean, String, String?> {
         return try {
             val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
@@ -612,23 +629,34 @@ class AndroidDeviceTelemetryProvider(
                 status == BatteryManager.BATTERY_STATUS_FULL ||
                 plugged != 0 ||
                 (bm?.isCharging == true)
-            val source = when {
-                (plugged and BatteryManager.BATTERY_PLUGGED_AC) != 0 -> "AC"
-                (plugged and BatteryManager.BATTERY_PLUGGED_USB) != 0 -> "USB"
-                (plugged and BatteryManager.BATTERY_PLUGGED_WIRELESS) != 0 -> "Wireless"
+            val (source, wire) = when {
+                (plugged and BatteryManager.BATTERY_PLUGGED_AC) != 0 -> "AC" to "ac"
+                (plugged and BatteryManager.BATTERY_PLUGGED_USB) != 0 -> "USB" to "usb"
+                (plugged and BatteryManager.BATTERY_PLUGGED_WIRELESS) != 0 -> "Wireless" to "wireless"
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    (plugged and BatteryManager.BATTERY_PLUGGED_DOCK) != 0 -> "Dock"
-                isCharging -> "Charging"
-                else -> "Unplugged"
+                    (plugged and BatteryManager.BATTERY_PLUGGED_DOCK) != 0 -> "Dock" to "dock"
+                isCharging -> "Charging" to null
+                else -> "Unplugged" to "none"
             }
-            isCharging to source
+            Triple(isCharging, source, wire)
         } catch (_: Exception) {
             val bmCharging = try {
                 context.getSystemService(BatteryManager::class.java)?.isCharging == true
             } catch (_: Exception) {
                 false
             }
-            bmCharging to if (bmCharging) "Charging" else "Unplugged"
+            Triple(bmCharging, if (bmCharging) "Charging" else "Unplugged", if (bmCharging) null else "none")
+        }
+    }
+
+    private fun readLastProcessExitReason(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return try {
+            val am = context.getSystemService(android.app.ActivityManager::class.java) ?: return null
+            val info = am.getHistoricalProcessExitReasons(context.packageName, 0, 1).firstOrNull() ?: return null
+            mapExitReason(info.reason)
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -655,6 +683,28 @@ class AndroidDeviceTelemetryProvider(
     }
 
     companion object {
+        const val SIGNAL_LOG_MIN_INTERVAL_MS = 5 * 60_000L
+
+        internal fun mapExitReason(reason: Int): String = when (reason) {
+            android.app.ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
+            android.app.ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
+            android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
+            android.app.ApplicationExitInfo.REASON_CRASH -> "CRASH"
+            android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
+            android.app.ApplicationExitInfo.REASON_ANR -> "ANR"
+            android.app.ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INITIALIZATION_FAILURE"
+            android.app.ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "PERMISSION_CHANGE"
+            android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
+            android.app.ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+            android.app.ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
+            android.app.ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY_DIED"
+            android.app.ApplicationExitInfo.REASON_OTHER -> "OTHER"
+            android.app.ApplicationExitInfo.REASON_FREEZER -> "FREEZER"
+            android.app.ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE -> "PACKAGE_STATE_CHANGE"
+            android.app.ApplicationExitInfo.REASON_PACKAGE_UPDATED -> "PACKAGE_UPDATED"
+            else -> "REASON_$reason"
+        }
+
         fun isLikelyEmulatorDevice(): Boolean {
             val fingerprint = Build.FINGERPRINT.lowercase()
             val model = Build.MODEL.lowercase()

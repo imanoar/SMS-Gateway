@@ -39,7 +39,11 @@ data class WorkManagerStatusSnapshot(
 )
 
 interface BackgroundWorkScheduler {
-    fun enqueueImmediateSync(reason: SyncReason, replaceExisting: Boolean = false): WorkEnqueueResult
+    fun enqueueImmediateSync(
+        reason: SyncReason,
+        replaceExisting: Boolean = false,
+        nonBlocking: Boolean = false
+    ): WorkEnqueueResult
     fun enqueueContinuationSync(reason: SyncReason): WorkEnqueueResult
     fun schedulePeriodicRecovery(intervalSeconds: Int, forceUpdate: Boolean = false)
     fun cancelAllGatewayWork()
@@ -67,12 +71,41 @@ class WorkManagerGatewayScheduler(
     private val diagnosticLogStore: DiagnosticLogStore? = null
 ) : BackgroundWorkScheduler {
 
-    override fun enqueueImmediateSync(reason: SyncReason, replaceExisting: Boolean): WorkEnqueueResult {
+    override fun enqueueImmediateSync(
+        reason: SyncReason,
+        replaceExisting: Boolean,
+        nonBlocking: Boolean
+    ): WorkEnqueueResult {
         val request = buildOneTimeSyncRequest(reason)
         val workId = request.id.toString()
         val shortId = workId.take(8)
         return try {
             val wm = WorkManager.getInstance(context)
+            val expedited = shouldUseExpedited(reason)
+            if (nonBlocking) {
+                val policy = if (replaceExisting) {
+                    ExistingWorkPolicy.REPLACE
+                } else {
+                    ExistingWorkPolicy.APPEND_OR_REPLACE
+                }
+                diagnosticLogStore?.logService(
+                    title = "WORK_ENQUEUE_REQUESTED",
+                    summary = "Requesting non-blocking unique sync id=$shortId reason=${reason.wireValue} policy=${policy.name} expedited=$expedited."
+                )
+                wm.enqueueUniqueWork(UNIQUE_SYNC_WORK_NAME, policy, request)
+                diagnosticLogStore?.logService(
+                    title = "WORK_ENQUEUE_SUCCEEDED",
+                    summary = "Enqueued non-blocking unique sync id=$shortId reason=${reason.wireValue} policy=${policy.name} expedited=$expedited."
+                )
+                return WorkEnqueueResult(
+                    succeeded = true,
+                    workId = workId,
+                    policy = policy.name,
+                    existingState = null,
+                    blockedOrDelayed = false,
+                    expeditedRequested = expedited
+                )
+            }
             val existingInfos = readWorkInfosSafe(wm, UNIQUE_SYNC_WORK_NAME)
             val activeRunning = existingInfos.firstOrNull { it.state == WorkInfo.State.RUNNING }
             val activeEnqueued = existingInfos.firstOrNull { it.state == WorkInfo.State.ENQUEUED }
@@ -120,7 +153,6 @@ class WorkManagerGatewayScheduler(
             val operation = wm.enqueueUniqueWork(UNIQUE_SYNC_WORK_NAME, policy, request)
             operation.result.get(3, TimeUnit.SECONDS)
 
-            val expedited = shouldUseExpedited(reason)
             diagnosticLogStore?.logService(
                 title = "WORK_ENQUEUE_SUCCEEDED",
                 summary = "Enqueued GatewaySyncWorker id=$shortId reason=${reason.wireValue} " +

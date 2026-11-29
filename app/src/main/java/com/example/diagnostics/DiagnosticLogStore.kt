@@ -101,15 +101,37 @@ object DiagnosticMasker {
  */
 class DiagnosticLogStore(
     private val maxEntries: Int = 350,
+    private val maxTelemetryEntries: Int = 40,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val storageFile: File? = null,
-    private val maxPersistedEntries: Int = 180
+    private val maxPersistedEntries: Int = 180,
+    private val persistDebounceMs: Long = 0L
 ) {
+    private val ringLock = Any()
     private val persistLock = Any()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val persistExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "tukri-diag-persist").apply { isDaemon = true }
+    }
+    private var pendingPersistTask: java.util.concurrent.ScheduledFuture<*>? = null
 
-    private val _logs = MutableStateFlow(loadPersistedEntries())
+    private val mainEntries = ArrayDeque<DiagnosticLogEntry>()
+    private val telemetryEntries = ArrayDeque<DiagnosticLogEntry>()
+
+    private val _logs = MutableStateFlow<List<DiagnosticLogEntry>>(emptyList())
     val logs: StateFlow<List<DiagnosticLogEntry>> = _logs.asStateFlow()
+
+    init {
+        val loaded = loadPersistedEntries()
+        synchronized(ringLock) {
+            loaded.forEach { entry ->
+                if (mainEntries.size < maxEntries) {
+                    mainEntries.addLast(entry)
+                }
+            }
+            _logs.value = snapshotMergedLocked()
+        }
+    }
 
     fun log(
         category: DiagnosticCategory,
@@ -126,13 +148,85 @@ class DiagnosticLogStore(
             summary = DiagnosticMasker.sanitize(summary) ?: summary,
             payload = DiagnosticMasker.sanitize(payload)
         )
-        var updatedList: List<DiagnosticLogEntry> = emptyList()
-        _logs.update { current ->
-            val next = listOf(entry) + current
-            updatedList = if (next.size > maxEntries) next.take(maxEntries) else next
-            updatedList
+        val merged: List<DiagnosticLogEntry>
+        synchronized(ringLock) {
+            mainEntries.addFirst(entry)
+            while (mainEntries.size > maxEntries) {
+                mainEntries.removeLast()
+            }
+            merged = snapshotMergedLocked()
         }
-        persistEntriesSafe(updatedList)
+        _logs.value = merged
+        schedulePersist()
+    }
+
+    /**
+     * Records low-priority RF / cellular signal telemetry into a separate, smaller ring buffer
+     * so signal churn can never evict FCM, WorkManager, HTTP, or SMS dispatch diagnostics.
+     */
+    fun logTelemetry(
+        title: String,
+        summary: String,
+        severity: DiagnosticSeverity = DiagnosticSeverity.INFO,
+        payload: String? = null
+    ) {
+        val entry = DiagnosticLogEntry(
+            timestampEpochMs = clock(),
+            category = DiagnosticCategory.TELEPHONY,
+            severity = severity,
+            title = DiagnosticMasker.sanitize(title) ?: title,
+            summary = DiagnosticMasker.sanitize(summary) ?: summary,
+            payload = DiagnosticMasker.sanitize(payload)
+        )
+        val merged: List<DiagnosticLogEntry>
+        synchronized(ringLock) {
+            telemetryEntries.addFirst(entry)
+            while (telemetryEntries.size > maxTelemetryEntries) {
+                telemetryEntries.removeLast()
+            }
+            merged = snapshotMergedLocked()
+        }
+        _logs.value = merged
+        // Telemetry ring is kept in memory without thrashing disk writes on every RF update.
+    }
+
+    /**
+     * Logs strictly allowlisted HTTP metadata: method, path, HTTP status, error code, and duration.
+     * Never records request or response bodies.
+     */
+    fun logHttpMetadata(
+        method: String,
+        path: String,
+        httpStatus: Int?,
+        errorCode: String?,
+        durationMs: Long
+    ) {
+        val severity = when {
+            httpStatus == null -> DiagnosticSeverity.ERROR
+            httpStatus >= 500 -> DiagnosticSeverity.ERROR
+            httpStatus >= 400 -> DiagnosticSeverity.WARN
+            else -> DiagnosticSeverity.INFO
+        }
+        val statusText = httpStatus?.let { "HTTP $it" } ?: "NETWORK_ERR"
+        val summary = buildString {
+            append("$statusText • ${durationMs}ms")
+            if (!errorCode.isNullOrBlank()) {
+                append(" • code=$errorCode")
+            }
+        }
+        val allowlistedPayload = buildString {
+            append("method=$method path=$path status=${httpStatus ?: "NONE"} durationMs=$durationMs")
+            if (!errorCode.isNullOrBlank()) {
+                append(" errorCode=$errorCode")
+            }
+        }
+        log(
+            category = DiagnosticCategory.HTTP,
+            severity = severity,
+            title = "$method $path",
+            summary = summary,
+            payload = allowlistedPayload
+        )
     }
 
     fun logHttp(
@@ -144,33 +238,12 @@ class DiagnosticLogStore(
         responsePayload: String?,
         error: String? = null
     ) {
-        val severity = when {
-            error != null -> DiagnosticSeverity.ERROR
-            httpStatus != null && httpStatus >= 500 -> DiagnosticSeverity.ERROR
-            httpStatus != null && httpStatus >= 400 -> DiagnosticSeverity.WARN
-            else -> DiagnosticSeverity.INFO
-        }
-        val statusText = httpStatus?.let { "HTTP $it" } ?: "NETWORK_ERR"
-        val combinedPayload = buildString {
-            if (!requestPayload.isNullOrBlank()) {
-                append("REQ: ").append(requestPayload)
-            }
-            if (!responsePayload.isNullOrBlank()) {
-                if (isNotEmpty()) append("\n")
-                append("RES: ").append(responsePayload)
-            }
-            if (!error.isNullOrBlank()) {
-                if (isNotEmpty()) append("\n")
-                append("ERR: ").append(error)
-            }
-        }.ifBlank { null }
-
-        log(
-            category = DiagnosticCategory.HTTP,
-            severity = severity,
-            title = "$method $path",
-            summary = "$statusText • ${durationMs}ms",
-            payload = combinedPayload
+        logHttpMetadata(
+            method = method,
+            path = path,
+            httpStatus = httpStatus,
+            errorCode = error?.take(64),
+            durationMs = durationMs
         )
     }
 
@@ -219,15 +292,56 @@ class DiagnosticLogStore(
         )
     }
 
+    fun flushToDisk() {
+        val snapshot = synchronized(ringLock) { mainEntries.toList() }
+        synchronized(persistLock) {
+            pendingPersistTask?.cancel(false)
+            pendingPersistTask = null
+        }
+        persistEntriesSafe(snapshot)
+    }
+
     fun clear() {
+        synchronized(ringLock) {
+            mainEntries.clear()
+            telemetryEntries.clear()
+        }
         _logs.value = emptyList()
         val file = storageFile ?: return
         synchronized(persistLock) {
+            pendingPersistTask?.cancel(false)
+            pendingPersistTask = null
             try {
                 if (file.exists()) file.delete()
             } catch (_: Exception) {
                 // Best-effort clear
             }
+        }
+    }
+
+    private fun snapshotMergedLocked(): List<DiagnosticLogEntry> {
+        if (telemetryEntries.isEmpty()) return mainEntries.toList()
+        if (mainEntries.isEmpty()) return telemetryEntries.toList()
+        return (mainEntries + telemetryEntries).sortedByDescending { it.timestampEpochMs }
+    }
+
+    private fun schedulePersist() {
+        if (storageFile == null) return
+        if (persistDebounceMs <= 0L) {
+            val snapshot = synchronized(ringLock) { mainEntries.toList() }
+            persistEntriesSafe(snapshot)
+            return
+        }
+        synchronized(persistLock) {
+            pendingPersistTask?.cancel(false)
+            pendingPersistTask = persistExecutor.schedule(
+                {
+                    val snapshot = synchronized(ringLock) { mainEntries.toList() }
+                    persistEntriesSafe(snapshot)
+                },
+                persistDebounceMs,
+                java.util.concurrent.TimeUnit.MILLISECONDS
+            )
         }
     }
 

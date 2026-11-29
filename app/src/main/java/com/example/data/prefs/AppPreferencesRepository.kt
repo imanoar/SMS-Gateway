@@ -83,6 +83,12 @@ data class AppSettings(
     val lastFcmOriginalPriority: String? = null,
     val lastFcmDeliveredPriority: String? = null,
     val lastFcmDeprioritized: Boolean = false,
+    val deprioritizedCount: Int = 0,
+    val lastDeprioritizedAtEpochMs: Long? = null,
+    val pendingWakeMessageId: String? = null,
+    val pendingWakeReceivedAtEpochMs: Long? = null,
+    val pendingWakeOriginalPriority: String? = null,
+    val pendingWakeDeliveredPriority: String? = null,
     val lastWorkExpeditedRequested: Boolean? = null,
     val lastDeletedMessagesEpochMs: Long? = null
 )
@@ -167,6 +173,12 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
             lastFcmOriginalPriority = prefs[KEY_LAST_FCM_ORIGINAL_PRIORITY],
             lastFcmDeliveredPriority = prefs[KEY_LAST_FCM_DELIVERED_PRIORITY],
             lastFcmDeprioritized = prefs[KEY_LAST_FCM_DEPRIORITIZED] ?: false,
+            deprioritizedCount = prefs[KEY_DEPRIORITIZED_COUNT] ?: 0,
+            lastDeprioritizedAtEpochMs = prefs[KEY_LAST_DEPRIORITIZED_AT],
+            pendingWakeMessageId = prefs[KEY_PENDING_WAKE_MESSAGE_ID],
+            pendingWakeReceivedAtEpochMs = prefs[KEY_PENDING_WAKE_RECEIVED_AT],
+            pendingWakeOriginalPriority = prefs[KEY_PENDING_WAKE_ORIGINAL_PRIORITY],
+            pendingWakeDeliveredPriority = prefs[KEY_PENDING_WAKE_DELIVERED_PRIORITY],
             lastWorkExpeditedRequested = prefs[KEY_LAST_WORK_EXPEDITED_REQUESTED],
             lastDeletedMessagesEpochMs = prefs[KEY_LAST_DELETED_MESSAGES_AT]
         )
@@ -189,6 +201,10 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
                 it[KEY_PENDING_WAKEUP_SYNC] = false
                 it.remove(KEY_PENDING_WAKEUP_REASON)
                 it.remove(KEY_PENDING_WAKEUP_AT)
+                it.remove(KEY_PENDING_WAKE_MESSAGE_ID)
+                it.remove(KEY_PENDING_WAKE_RECEIVED_AT)
+                it.remove(KEY_PENDING_WAKE_ORIGINAL_PRIORITY)
+                it.remove(KEY_PENDING_WAKE_DELIVERED_PRIORITY)
             }
         }
     }
@@ -269,7 +285,13 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
         dataStore.edit { it[KEY_LAST_WAKEUP_AT] = epochMs }
     }
 
-    suspend fun markPendingWakeUp(reason: SyncReason, epochMs: Long) {
+    suspend fun markPendingWakeUp(
+        reason: SyncReason,
+        epochMs: Long,
+        wakeMessageId: String? = null,
+        originalPriority: String? = null,
+        deliveredPriority: String? = null
+    ) {
         dataStore.edit {
             it[KEY_PENDING_WAKEUP_SYNC] = true
             it[KEY_PENDING_WAKEUP_REASON] = reason.wireValue
@@ -277,6 +299,16 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
             it[KEY_LAST_WAKE_PERSISTED_AT] = epochMs
             if (reason == SyncReason.PUSH) {
                 it[KEY_LAST_WAKEUP_AT] = epochMs
+                if (!wakeMessageId.isNullOrBlank()) {
+                    it[KEY_PENDING_WAKE_MESSAGE_ID] = wakeMessageId
+                    it[KEY_PENDING_WAKE_RECEIVED_AT] = epochMs
+                    if (originalPriority != null) {
+                        it[KEY_PENDING_WAKE_ORIGINAL_PRIORITY] = originalPriority
+                    }
+                    if (deliveredPriority != null) {
+                        it[KEY_PENDING_WAKE_DELIVERED_PRIORITY] = deliveredPriority
+                    }
+                }
             }
         }
     }
@@ -286,6 +318,10 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
             it[KEY_PENDING_WAKEUP_SYNC] = false
             it.remove(KEY_PENDING_WAKEUP_REASON)
             it.remove(KEY_PENDING_WAKEUP_AT)
+            it.remove(KEY_PENDING_WAKE_MESSAGE_ID)
+            it.remove(KEY_PENDING_WAKE_RECEIVED_AT)
+            it.remove(KEY_PENDING_WAKE_ORIGINAL_PRIORITY)
+            it.remove(KEY_PENDING_WAKE_DELIVERED_PRIORITY)
         }
     }
 
@@ -300,6 +336,10 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
                 prefs[KEY_PENDING_WAKEUP_SYNC] = false
                 prefs.remove(KEY_PENDING_WAKEUP_REASON)
                 prefs.remove(KEY_PENDING_WAKEUP_AT)
+                prefs.remove(KEY_PENDING_WAKE_MESSAGE_ID)
+                prefs.remove(KEY_PENDING_WAKE_RECEIVED_AT)
+                prefs.remove(KEY_PENDING_WAKE_ORIGINAL_PRIORITY)
+                prefs.remove(KEY_PENDING_WAKE_DELIVERED_PRIORITY)
             }
         }
     }
@@ -377,12 +417,17 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
     suspend fun recordFcmPriorityMetrics(
         originalPriority: String,
         deliveredPriority: String,
-        deprioritized: Boolean
+        deprioritized: Boolean,
+        epochMs: Long = System.currentTimeMillis()
     ) {
         dataStore.edit {
             it[KEY_LAST_FCM_ORIGINAL_PRIORITY] = originalPriority
             it[KEY_LAST_FCM_DELIVERED_PRIORITY] = deliveredPriority
             it[KEY_LAST_FCM_DEPRIORITIZED] = deprioritized
+            if (deprioritized) {
+                it[KEY_DEPRIORITIZED_COUNT] = (it[KEY_DEPRIORITIZED_COUNT] ?: 0) + 1
+                it[KEY_LAST_DEPRIORITIZED_AT] = epochMs
+            }
         }
     }
 
@@ -536,5 +581,13 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
         private val KEY_LAST_FCM_DEPRIORITIZED = booleanPreferencesKey("v2_last_fcm_deprioritized")
         private val KEY_LAST_WORK_EXPEDITED_REQUESTED = booleanPreferencesKey("v2_last_work_expedited_requested")
         private val KEY_LAST_DELETED_MESSAGES_AT = longPreferencesKey("v2_last_deleted_messages_at")
+
+        // V2.0.4 Deprioritization counters and pending wake echo metadata
+        private val KEY_DEPRIORITIZED_COUNT = intPreferencesKey("v2_deprioritized_count")
+        private val KEY_LAST_DEPRIORITIZED_AT = longPreferencesKey("v2_last_deprioritized_at")
+        private val KEY_PENDING_WAKE_MESSAGE_ID = stringPreferencesKey("v2_pending_wake_message_id")
+        private val KEY_PENDING_WAKE_RECEIVED_AT = longPreferencesKey("v2_pending_wake_received_at")
+        private val KEY_PENDING_WAKE_ORIGINAL_PRIORITY = stringPreferencesKey("v2_pending_wake_original_priority")
+        private val KEY_PENDING_WAKE_DELIVERED_PRIORITY = stringPreferencesKey("v2_pending_wake_delivered_priority")
     }
 }

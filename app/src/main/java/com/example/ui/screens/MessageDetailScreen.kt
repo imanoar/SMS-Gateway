@@ -231,10 +231,23 @@ fun MessageDetailScreen(
                                             text = "Event ${ev.eventId.take(10)} • ${ev.status.uppercase()}",
                                             style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily)
                                         )
+                                        val isRejected = ev.uploaded && ev.lastError != null
                                         StatusPill(
-                                            text = if (ev.uploaded) "UPLOADED" else "PENDING (${ev.retryCount} retries)",
-                                            containerColor = if (ev.uploaded) cs.primaryContainer else cs.tertiaryContainer,
-                                            contentColor = if (ev.uploaded) cs.onPrimaryContainer else cs.onTertiaryContainer
+                                            text = when {
+                                                isRejected -> "REJECTED"
+                                                ev.uploaded -> "UPLOADED"
+                                                else -> "PENDING (${ev.retryCount} retries)"
+                                            },
+                                            containerColor = when {
+                                                isRejected -> cs.errorContainer
+                                                ev.uploaded -> cs.primaryContainer
+                                                else -> cs.tertiaryContainer
+                                            },
+                                            contentColor = when {
+                                                isRejected -> cs.onErrorContainer
+                                                ev.uploaded -> cs.onPrimaryContainer
+                                                else -> cs.onTertiaryContainer
+                                            }
                                         )
                                     }
                                     if (ev.lastError != null) {

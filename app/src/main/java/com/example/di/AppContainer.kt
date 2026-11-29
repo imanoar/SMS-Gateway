@@ -31,12 +31,14 @@ class AppContainer(context: Context) {
     private val appContext = context.applicationContext
 
     var diagnosticLogStore: DiagnosticLogStore = DiagnosticLogStore(
-        storageFile = File(appContext.filesDir, "sanitized_diagnostics.json")
+        storageFile = File(appContext.filesDir, "sanitized_diagnostics.json"),
+        persistDebounceMs = 2_000L
     )
         internal set
 
     val database: AppDatabase = AppDatabase.create(appContext)
-    val messageRepository: MessageRepository = MessageRepository(database)
+    var messageRepository: MessageRepository = MessageRepository(database)
+        internal set
     var preferencesRepository: AppPreferencesRepository = AppPreferencesRepository(appContext)
         internal set
 
@@ -60,13 +62,14 @@ class AppContainer(context: Context) {
 
     val pushTargetProvider: PushTargetProvider = FirebasePushTargetProvider(appContext)
 
-    val pushRegistrationManager: PushRegistrationManager = PushRegistrationManager(
+    var pushRegistrationManager: PushRegistrationManager = PushRegistrationManager(
         pushTargetProvider = pushTargetProvider,
         gatewayApi = gatewayApi,
         preferencesRepository = preferencesRepository,
         credentialStorage = credentialStorage,
         diagnosticLogStore = diagnosticLogStore
     )
+        internal set
 
     var workScheduler: BackgroundWorkScheduler = WorkManagerGatewayScheduler(
         context = appContext,
@@ -98,6 +101,7 @@ class AppContainer(context: Context) {
         context = appContext,
         diagnosticLogStore = diagnosticLogStore,
         onNetworkRestored = { gatewayCoordinator.onNetworkRestored() },
+        onNetworkLost = { gatewayCoordinator.onNetworkLost() },
         onConnectivityChanged = { online -> gatewayCoordinator.onConnectivityStateChanged(online) }
     )
 }

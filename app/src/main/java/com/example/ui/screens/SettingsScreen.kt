@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.app.NotificationManager
+import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -59,6 +61,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
 import com.example.R
 import com.example.domain.LocalRecipientPolicy
 import com.example.domain.PhoneNormalizer
@@ -264,6 +267,91 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(10.dp))
                 HorizontalDivider(color = cs.outlineVariant)
                 Spacer(modifier = Modifier.height(8.dp))
+
+                val checkNotifPermitted = deepIdle.notificationsEnabled
+                val checkUrgentSetting = settings.urgentWakeNotificationsEnabled
+                val checkUrgentChannelHigh = (deepIdle.urgentChannelImportance ?: 0) >= NotificationManager.IMPORTANCE_HIGH
+                val checkBatteryOptExempt = deepIdle.isIgnoringBatteryOptimizations
+                val checkNotBgRestricted = !deepIdle.isBackgroundRestricted
+                val checkStandbyBucket = deepIdle.appStandbyBucket != null && deepIdle.appStandbyBucket <= 20
+                val checkDataSaverOff = !deepIdle.isDataSaverRestricting
+                val readyCount = listOf(
+                    checkNotifPermitted,
+                    checkUrgentSetting,
+                    checkUrgentChannelHigh,
+                    checkBatteryOptExempt,
+                    checkNotBgRestricted,
+                    checkStandbyBucket,
+                    checkDataSaverOff
+                ).count { it }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_deep_idle_checklist"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Deep-Idle Readiness Checklist", style = MaterialTheme.typography.titleSmall)
+                    StatusPill(
+                        text = "$readyCount/7 READY",
+                        containerColor = if (readyCount == 7) cs.primaryContainer else cs.errorContainer,
+                        contentColor = if (readyCount == 7) cs.onPrimaryContainer else cs.onErrorContainer
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                PermissionStatusRow(
+                    label = "1. Notifications permitted",
+                    granted = checkNotifPermitted,
+                    grantedText = "OK",
+                    deniedText = "FIX"
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                PermissionStatusRow(
+                    label = "2. Urgent alerts setting enabled",
+                    granted = checkUrgentSetting,
+                    grantedText = "OK",
+                    deniedText = "FIX"
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                PermissionStatusRow(
+                    label = "3. Urgent channel importance HIGH",
+                    granted = checkUrgentChannelHigh,
+                    grantedText = "HIGH (${deepIdle.urgentChannelImportance})",
+                    deniedText = "LOW (${deepIdle.urgentChannelImportance ?: 0})"
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                PermissionStatusRow(
+                    label = "4. Battery optimization exempt",
+                    granted = checkBatteryOptExempt,
+                    grantedText = "EXEMPT",
+                    deniedText = "OPTIMIZED"
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                PermissionStatusRow(
+                    label = "5. Not background-restricted",
+                    granted = checkNotBgRestricted,
+                    grantedText = "UNRESTRICTED",
+                    deniedText = "RESTRICTED"
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                PermissionStatusRow(
+                    label = "6. Standby bucket ≤ 20 (ACTIVE/WORKING_SET)",
+                    granted = checkStandbyBucket,
+                    grantedText = "${deepIdle.appStandbyBucketLabel} (${deepIdle.appStandbyBucket})",
+                    deniedText = "${deepIdle.appStandbyBucketLabel} (${deepIdle.appStandbyBucket ?: "?"})"
+                )
+                HorizontalDivider(color = cs.outlineVariant)
+                PermissionStatusRow(
+                    label = "7. Data saver not restricting",
+                    granted = checkDataSaverOff,
+                    grantedText = "OFF / ALLOWED",
+                    deniedText = "RESTRICTING"
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = cs.outlineVariant)
+                Spacer(modifier = Modifier.height(8.dp))
                 Text("Observable Android System States", style = MaterialTheme.typography.titleSmall)
                 Spacer(modifier = Modifier.height(4.dp))
 
@@ -388,13 +476,21 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = {
+                        val appDetailsFallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.fromParts("package", context.packageName, null)
+                        }
                         try {
-                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            val directRequest = Intent(
+                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                            context.startActivity(directRequest)
                         } catch (_: Exception) {
-                            val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                data = Uri.fromParts("package", context.packageName, null)
+                            try {
+                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            } catch (_: Exception) {
+                                context.startActivity(appDetailsFallback)
                             }
-                            context.startActivity(fallback)
                         }
                     },
                     modifier = Modifier
@@ -403,7 +499,62 @@ fun SettingsScreen(
                 ) {
                     Icon(Icons.Default.BatteryAlert, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Open Battery Optimization Settings")
+                    Text("Request Battery Optimization Exemption")
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val appDetailsFallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", context.packageName, null)
+                            }
+                            try {
+                                val miuiAutostart = Intent().apply {
+                                    component = ComponentName(
+                                        "com.miui.securitycenter",
+                                        "com.miui.permcenter.autostart.AutoStartManagementActivity"
+                                    )
+                                }
+                                context.startActivity(miuiAutostart)
+                            } catch (_: Exception) {
+                                context.startActivity(appDetailsFallback)
+                            }
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("settings_miui_autostart_button")
+                    ) {
+                        Text("MIUI Autostart")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val appDetailsFallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", context.packageName, null)
+                            }
+                            try {
+                                val miuiPowerKeeper = Intent().apply {
+                                    component = ComponentName(
+                                        "com.miui.powerkeeper",
+                                        "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"
+                                    )
+                                    putExtra("package_name", context.packageName)
+                                    putExtra("package_label", context.getString(R.string.app_name))
+                                }
+                                context.startActivity(miuiPowerKeeper)
+                            } catch (_: Exception) {
+                                context.startActivity(appDetailsFallback)
+                            }
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("settings_miui_battery_saver_button")
+                    ) {
+                        Text("MIUI Battery Saver")
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -688,7 +839,7 @@ fun SettingsScreen(
                     text = buildString {
                         append("App Name      : Tukri SMS Gateway\n")
                         append("Application ID: ${SafetyLimits.EXPECTED_ANDROID_PACKAGE}\n")
-                        append("Version       : ${SafetyLimits.APP_VERSION} (versionCode ${SafetyLimits.APP_VERSION_CODE})\n")
+                        append("Version       : ${BuildConfig.VERSION_NAME} (versionCode ${BuildConfig.VERSION_CODE})\n")
                         append("Firebase Proj : ${SafetyLimits.EXPECTED_FIREBASE_PROJECT_ID} (#${SafetyLimits.EXPECTED_FIREBASE_PROJECT_NUMBER})\n")
                         append("FCM Mode      : Modern FID (onRegistered)\n")
                         append("Architecture  : Event-Driven FCM + WorkManager (No FGS)\n")

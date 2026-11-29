@@ -1,6 +1,7 @@
 package com.example.push
 
 import android.content.Context
+import com.example.BuildConfig
 import com.example.data.network.ApiResult
 import com.example.data.network.GatewayApi
 import com.example.data.network.PushRegistrationRequest
@@ -23,6 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import java.security.MessageDigest
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -124,7 +126,9 @@ class FirebasePushTargetProvider(
             )
         }
         return try {
-            FirebaseMessaging.getInstance().register().awaitResult()
+            withTimeout(10_000L) {
+                FirebaseMessaging.getInstance().register().awaitResult()
+            }
             FcmRegistrationTriggerResult.Triggered
         } catch (t: Throwable) {
             FcmRegistrationTriggerResult.Failed(
@@ -141,7 +145,9 @@ class FirebasePushTargetProvider(
             )
         }
         return try {
-            FirebaseMessaging.getInstance().unregister().awaitResult()
+            withTimeout(10_000L) {
+                FirebaseMessaging.getInstance().unregister().awaitResult()
+            }
             FcmRegistrationTriggerResult.Triggered
         } catch (t: Throwable) {
             FcmRegistrationTriggerResult.Failed(
@@ -286,7 +292,7 @@ class PushRegistrationManager(
             expectedHash != null &&
             settings.lastUploadedPushTargetHash == expectedHash &&
             settings.lastUploadedPushTargetType == PushTargetType.FID.wireValue &&
-            settings.lastUploadedPushAppVersion == SafetyLimits.APP_VERSION
+            settings.lastUploadedPushAppVersion == BuildConfig.VERSION_NAME
 
         val computedState = when {
             !status.isReady -> PushRegistrationState.UNCONFIGURED
@@ -526,7 +532,7 @@ class PushRegistrationManager(
         if (!force &&
             settings.lastUploadedPushTargetHash == fingerprint &&
             settings.lastUploadedPushTargetType == PushTargetType.FID.wireValue &&
-            settings.lastUploadedPushAppVersion == SafetyLimits.APP_VERSION
+            settings.lastUploadedPushAppVersion == BuildConfig.VERSION_NAME
         ) {
             _health.update {
                 it.copy(
@@ -567,7 +573,7 @@ class PushRegistrationManager(
                 provider = "fcm",
                 targetType = PushTargetType.FID.wireValue,
                 target = confirmedFid,
-                appVersion = SafetyLimits.APP_VERSION
+                appVersion = BuildConfig.VERSION_NAME
             )
         )
 
@@ -595,7 +601,7 @@ class PushRegistrationManager(
                 preferencesRepository.recordPushRegistrationUploaded(
                     targetHash = fingerprint,
                     targetType = PushTargetType.FID,
-                    appVersion = SafetyLimits.APP_VERSION,
+                    appVersion = BuildConfig.VERSION_NAME,
                     epochMs = now
                 )
                 _health.update {
@@ -615,7 +621,7 @@ class PushRegistrationManager(
                 }
                 diagnosticLogStore.logPush(
                     title = "BACKEND_PUSH_REGISTRATION_SUCCEEDED",
-                    summary = "Backend acknowledged FID push target (hash=${sha256Hex(confirmedFid).take(10)}…, appVersion=${SafetyLimits.APP_VERSION})."
+                    summary = "Backend acknowledged FID push target (hash=${sha256Hex(confirmedFid).take(10)}…, appVersion=${BuildConfig.VERSION_NAME})."
                 )
                 PushSyncOutcome.Registered
             }
@@ -695,7 +701,7 @@ class PushRegistrationManager(
     }
 
     companion object {
-        fun computeUploadFingerprint(installationId: String, appVersion: String = SafetyLimits.APP_VERSION): String =
+        fun computeUploadFingerprint(installationId: String, appVersion: String = BuildConfig.VERSION_NAME): String =
             sha256Hex("fcm:fid:${installationId.trim()}:$appVersion")
 
         fun sha256Hex(input: String): String {

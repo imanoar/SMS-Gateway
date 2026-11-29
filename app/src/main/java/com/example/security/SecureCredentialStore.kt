@@ -22,9 +22,17 @@ data class PairedCredentials(
     val pairedAtEpochMs: Long
 )
 
+sealed interface CredentialLoadResult {
+    data class Loaded(val credentials: PairedCredentials) : CredentialLoadResult
+    data object Absent : CredentialLoadResult
+    data class DecryptFailed(val reason: String) : CredentialLoadResult
+}
+
 interface CredentialStorage {
     val credentialsFlow: StateFlow<PairedCredentials?>
     fun loadCredentials(): PairedCredentials?
+    fun loadCredentialsDetailed(): CredentialLoadResult =
+        loadCredentials()?.let { CredentialLoadResult.Loaded(it) } ?: CredentialLoadResult.Absent
     fun saveCredentials(credentials: PairedCredentials)
     fun clearCredentials()
     fun loadFcmRegisteredFid(): String? = null
@@ -35,6 +43,8 @@ interface CredentialStorage {
 /**
  * Android Keystore-backed AES-256-GCM credential encryption store.
  * Stores encrypted device credentials in a private SharedPreferences file excluded from backup.
+ * Caches decrypted credentials in memory to survive transient Keystore wake-up errors and
+ * distinguishes absent credentials from decrypt failures.
  * Never logs raw tokens or stores administrative/client API keys.
  */
 class AndroidKeystoreCredentialStore(
@@ -45,13 +55,38 @@ class AndroidKeystoreCredentialStore(
     private val prefs: SharedPreferences =
         context.getSharedPreferences(PREFS_FILE_NAME, Context.MODE_PRIVATE)
 
-    private val _credentialsFlow = MutableStateFlow(loadCredentialsInternal())
+    @Volatile
+    private var cachedCredentials: PairedCredentials? = null
+
+    @Volatile
+    private var cachedFcmFid: String? = null
+
+    private val _credentialsFlow = MutableStateFlow(
+        (loadCredentialsDetailedInternal() as? CredentialLoadResult.Loaded)?.credentials
+    )
     override val credentialsFlow: StateFlow<PairedCredentials?> = _credentialsFlow.asStateFlow()
 
     override fun loadCredentials(): PairedCredentials? {
-        val loaded = loadCredentialsInternal()
-        _credentialsFlow.value = loaded
-        return loaded
+        return when (val result = loadCredentialsDetailed()) {
+            is CredentialLoadResult.Loaded -> result.credentials
+            CredentialLoadResult.Absent -> {
+                _credentialsFlow.value = null
+                null
+            }
+            is CredentialLoadResult.DecryptFailed -> null
+        }
+    }
+
+    override fun loadCredentialsDetailed(): CredentialLoadResult {
+        cachedCredentials?.let { return CredentialLoadResult.Loaded(it) }
+        val result = loadCredentialsDetailedInternal()
+        if (result is CredentialLoadResult.Loaded) {
+            cachedCredentials = result.credentials
+            _credentialsFlow.value = result.credentials
+        } else if (result is CredentialLoadResult.Absent) {
+            _credentialsFlow.value = null
+        }
+        return result
     }
 
     override fun saveCredentials(credentials: PairedCredentials) {
@@ -65,6 +100,7 @@ class AndroidKeystoreCredentialStore(
             .putBoolean(KEY_LEGACY_IS_MOCK, false)
             .putLong(KEY_PAIRED_AT, credentials.pairedAtEpochMs)
             .apply()
+        cachedCredentials = credentials
         _credentialsFlow.value = credentials
     }
 
@@ -78,16 +114,18 @@ class AndroidKeystoreCredentialStore(
             .remove(KEY_LEGACY_IS_MOCK)
             .remove(KEY_PAIRED_AT)
             .apply()
+        cachedCredentials = null
         _credentialsFlow.value = null
     }
 
     override fun loadFcmRegisteredFid(): String? {
+        cachedFcmFid?.let { return it }
         val encFid = prefs.getString(KEY_FCM_REGISTERED_FID, null) ?: return null
-        return try {
-            decrypt(encFid).trim().takeIf { it.isNotEmpty() }
-        } catch (_: Exception) {
-            null
+        val decrypted = decryptWithRetry(encFid)?.trim()?.takeIf { it.isNotEmpty() }
+        if (decrypted != null) {
+            cachedFcmFid = decrypted
         }
+        return decrypted
     }
 
     override fun saveFcmRegisteredFid(installationId: String) {
@@ -95,39 +133,77 @@ class AndroidKeystoreCredentialStore(
         if (clean.isEmpty()) return
         val encrypted = encrypt(clean)
         prefs.edit().putString(KEY_FCM_REGISTERED_FID, encrypted).apply()
+        cachedFcmFid = clean
     }
 
     override fun clearFcmRegisteredFid() {
         prefs.edit().remove(KEY_FCM_REGISTERED_FID).apply()
+        cachedFcmFid = null
     }
 
-    private fun loadCredentialsInternal(): PairedCredentials? {
-        val encDeviceId = prefs.getString(KEY_DEVICE_ID, null) ?: return null
-        val encToken = prefs.getString(KEY_DEVICE_TOKEN, null) ?: return null
-        val url = prefs.getString(KEY_BACKEND_URL, null) ?: return null
+    private fun loadCredentialsDetailedInternal(): CredentialLoadResult {
+        val encDeviceId = prefs.getString(KEY_DEVICE_ID, null)
+        val encToken = prefs.getString(KEY_DEVICE_TOKEN, null)
+        val url = prefs.getString(KEY_BACKEND_URL, null)
+        if (encDeviceId == null || encToken == null || url == null) {
+            return CredentialLoadResult.Absent
+        }
         val name = prefs.getString(KEY_DEVICE_NAME, "Gateway Device") ?: "Gateway Device"
         // Legacy prototype v1.x mock credentials are ignored in production V2
-        if (prefs.getBoolean(KEY_LEGACY_IS_MOCK, false)) return null
+        if (prefs.getBoolean(KEY_LEGACY_IS_MOCK, false)) return CredentialLoadResult.Absent
         val pairedAt = prefs.getLong(KEY_PAIRED_AT, 0L)
 
-        return try {
-            val deviceId = decrypt(encDeviceId)
-            val token = decrypt(encToken)
-            if (deviceId.isBlank() || token.isBlank()) {
-                null
-            } else {
-                PairedCredentials(
-                    deviceId = deviceId,
-                    deviceToken = token,
-                    backendBaseUrl = url,
-                    deviceName = name,
-                    pairedAtEpochMs = pairedAt
-                )
+        var lastError: Throwable? = null
+        for (attempt in 0 until DECRYPT_MAX_ATTEMPTS) {
+            try {
+                val deviceId = decrypt(encDeviceId)
+                val token = decrypt(encToken)
+                return if (deviceId.isBlank() || token.isBlank()) {
+                    CredentialLoadResult.DecryptFailed("Decrypted credentials were blank.")
+                } else {
+                    val creds = PairedCredentials(
+                        deviceId = deviceId,
+                        deviceToken = token,
+                        backendBaseUrl = url,
+                        deviceName = name,
+                        pairedAtEpochMs = pairedAt
+                    )
+                    cachedCredentials = creds
+                    CredentialLoadResult.Loaded(creds)
+                }
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt + 1 < DECRYPT_MAX_ATTEMPTS) {
+                    try {
+                        Thread.sleep(DECRYPT_RETRY_BACKOFF_MS * (attempt + 1))
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
             }
-        } catch (_: Exception) {
-            // Key invalidated or corrupted ciphertext; fail closed and require re-pairing
-            null
         }
+        return CredentialLoadResult.DecryptFailed(
+            lastError?.javaClass?.simpleName ?: "KeystoreDecryptError"
+        )
+    }
+
+    private fun decryptWithRetry(encoded: String): String? {
+        for (attempt in 0 until DECRYPT_MAX_ATTEMPTS) {
+            try {
+                return decrypt(encoded)
+            } catch (_: Exception) {
+                if (attempt + 1 < DECRYPT_MAX_ATTEMPTS) {
+                    try {
+                        Thread.sleep(DECRYPT_RETRY_BACKOFF_MS * (attempt + 1))
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+            }
+        }
+        return null
     }
 
     private fun getOrCreateSecretKey(): SecretKey {
@@ -178,6 +254,8 @@ class AndroidKeystoreCredentialStore(
         private const val DEFAULT_KEY_ALIAS = "tukri_gateway_aes256_gcm_key"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
+        private const val DECRYPT_MAX_ATTEMPTS = 3
+        private const val DECRYPT_RETRY_BACKOFF_MS = 25L
 
         private const val KEY_DEVICE_ID = "enc_device_id"
         private const val KEY_DEVICE_TOKEN = "enc_device_token"

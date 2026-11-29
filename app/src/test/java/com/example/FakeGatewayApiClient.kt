@@ -13,6 +13,8 @@ import com.example.data.network.PairDeviceRequest
 import com.example.data.network.PairDeviceResponseData
 import com.example.data.network.PushRegistrationRequest
 import com.example.data.network.PushRegistrationResponseData
+import com.example.data.network.ReleaseJobRequest
+import com.example.data.network.ReleaseJobResponseData
 import com.example.data.network.RemoteJobDto
 import com.example.domain.GatewayErrorCode
 import com.example.domain.SafetyLimits
@@ -41,18 +43,23 @@ class FakeGatewayApiClient(
     var simulateNetworkFailure: Boolean = false
     var simulateRateLimitRetryAfterSec: Long? = null
     var simulateEventConflict409: Boolean = false
-    var simulateEventConflictCode: String = "DUPLICATE_EVENT"
+    var simulateEventConflictCode: String = "INVALID_TRANSITION"
     var simulatePushFailureOnce: Boolean = false
     var simulatePushNotAcknowledgedOnce: Boolean = false
+    var pushRegistrationStatus: String? = null
 
     val queuedJobs = ArrayDeque<RemoteJobDto>()
     val syncRequests = mutableListOf<GatewaySyncRequest>()
     val pushRegistrations = mutableListOf<PushRegistrationRequest>()
     val beginRequests = mutableListOf<Pair<String, BeginJobRequest>>()
+    val releaseRequests = mutableListOf<Pair<String, ReleaseJobRequest>>()
     val receivedEvents = mutableListOf<JobEventRequest>()
     val seenEventIds = mutableSetOf<String>()
 
+    var syncResponseInterceptor: ((GatewaySyncRequest) -> ApiResult<GatewaySyncResponseData>?)? = null
     var beginResponseInterceptor: ((jobId: String, request: BeginJobRequest) -> ApiResult<BeginJobResponseData>)? = null
+    var releaseResponseInterceptor: ((jobId: String, request: ReleaseJobRequest) -> ApiResult<ReleaseJobResponseData>)? = null
+    var eventResponseInterceptor: ((jobId: String, request: JobEventRequest) -> ApiResult<JobEventResponseData>?)? = null
     var onSyncCalled: ((GatewaySyncRequest) -> Unit)? = null
 
     fun enqueueJob(
@@ -182,6 +189,7 @@ class FakeGatewayApiClient(
         }
         syncRequests.add(request)
         onSyncCalled?.invoke(request)
+        syncResponseInterceptor?.invoke(request)?.let { return it }
 
         val claimedJob = if (request.claim && !paused && queuedJobs.isNotEmpty()) {
             queuedJobs.removeFirst()
@@ -196,7 +204,8 @@ class FakeGatewayApiClient(
                 realSmsEnabled = realSmsEnabled,
                 recoveryIntervalSeconds = recoveryIntervalSeconds,
                 job = claimedJob,
-                moreEligible = moreEligible
+                moreEligible = moreEligible,
+                pushRegistration = pushRegistrationStatus
             )
         )
     }
@@ -250,6 +259,25 @@ class FakeGatewayApiClient(
 
     val rejectedRecipientJobIds = mutableSetOf<String>()
 
+    override suspend fun releaseJob(
+        baseUrl: String,
+        deviceToken: String,
+        jobId: String,
+        request: ReleaseJobRequest
+    ): ApiResult<ReleaseJobResponseData> {
+        if (simulateNetworkFailure) return networkFailure()
+        checkAuth(deviceToken)?.let { return it }
+        releaseRequests.add(jobId to request)
+        releaseResponseInterceptor?.let { return it(jobId, request) }
+        return ApiResult.Success(
+            ReleaseJobResponseData(
+                jobId = jobId,
+                attemptId = request.attemptId,
+                status = "queued"
+            )
+        )
+    }
+
     override suspend fun reportJobEvent(
         baseUrl: String,
         deviceToken: String,
@@ -258,6 +286,7 @@ class FakeGatewayApiClient(
     ): ApiResult<JobEventResponseData> {
         if (simulateNetworkFailure) return networkFailure()
         checkAuth(deviceToken)?.let { return it }
+        eventResponseInterceptor?.invoke(jobId, request)?.let { return it }
         if (simulateEventConflict409) {
             return ApiResult.Failure(
                 code = simulateEventConflictCode,

@@ -2,27 +2,23 @@ package com.example.push
 
 import com.example.TukriGatewayApp
 import com.example.diagnostics.DiagnosticSeverity
+import com.example.security.CredentialLoadResult
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 
 /**
- * Production V2.0.3 FID-based FCM receiver for Tukri SMS Gateway.
+ * Production V2.0.4 FID-based FCM receiver for Tukri SMS Gateway.
  *
- * Deep-Idle & Priority Hardening:
- * - Implements `onRegistered(installationId)` and `onUnregistered(installationId)` (FID mode).
- * - Does NOT implement deprecated `onNewToken` or call legacy `getToken()` while FID mode is active.
- * - Captures `RemoteMessage.originalPriority`, `RemoteMessage.priority`, `sentTime`, and live
- *   `DeepIdleEnvironmentSnapshot` to diagnose FCM deprioritization or Doze deferral directly on device.
- * - For high-priority wake-ups (`PRIORITY_HIGH` or `urgent=true`), immediately posts a strictly masked,
- *   rate-limited operator notification via [GatewayNotificationHelper] when enabled & permitted,
- *   satisfying Android/FCM high-priority visible-notification rules BEFORE enqueueing WorkManager sync.
- * - Implements `onDeletedMessages()` so messages dropped/collapsed by FCM during extended idle
- *   automatically trigger durable wake-up persistence and immediate WorkManager recovery.
- * - Completes durable pending-wakeup persistence (`WAKE_PERSISTED`) & WorkManager enqueue synchronously on
- *   an IO dispatcher before returning from `onMessageReceived` / `onDeletedMessages`.
- * - Never dispatches SMS directly from FCM payload data.
+ * Strict onMessageReceived execution order (A8):
+ * 1. Parse payload.
+ * 2. Persist pending wake (including messageId, receivedAt, originalPriority, deliveredPriority,
+ *    and deprioritized counters) even on Keystore decrypt errors.
+ * 3. Post masked user-visible notification for HIGH wakes (active alert if enabled, minimal
+ *    "Tukri gateway is disabled. Open the app." alert if disabled/unpaired/toggle off).
+ * 4. Enqueue WorkManager sync non-blocking (never blocking on `.get()` inside FCM handler).
+ * 5. Only then refresh telemetry and record diagnostics.
  */
 class TukriFirebaseMessagingService : FirebaseMessagingService() {
 
@@ -39,39 +35,45 @@ class TukriFirebaseMessagingService : FirebaseMessagingService() {
         val app = applicationContext as? TukriGatewayApp ?: return
         runBlocking(Dispatchers.IO) {
             app.container.pushRegistrationManager.onFcmInstallationUnregistered(installationId)
+            app.container.pushRegistrationManager.syncRegistrationIfNeeded(force = true, forceRefreshFcm = true)
+            app.container.gatewayCoordinator.onFcmUnregisteredRecovery()
         }
     }
 
     override fun onDeletedMessages() {
         super.onDeletedMessages()
         val app = applicationContext as? TukriGatewayApp ?: return
-        val diagnostics = app.container.diagnosticLogStore
+        runBlocking(Dispatchers.IO) {
+            app.container.gatewayCoordinator.onFcmMessagesDeleted()
+            app.container.pushRegistrationManager.syncRegistrationIfNeeded(force = true, forceRefreshFcm = true)
+        }
         val env = app.container.telemetryProvider.refresh().deepIdleSnapshot
-        diagnostics.logPush(
+        app.container.diagnosticLogStore.logPush(
             title = "FCM_MESSAGES_DELETED",
-            summary = "FCM dropped or collapsed pending messages during idle/offline period. Triggering durable recovery sync.",
+            summary = "FCM dropped or collapsed pending messages during idle/offline period. Triggered push re-registration and expedited recovery sync.",
             severity = DiagnosticSeverity.WARN,
             payload = env.toSanitizedDiagnosticSummary()
         )
-        runBlocking(Dispatchers.IO) {
-            app.container.gatewayCoordinator.onFcmMessagesDeleted()
-        }
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
         val app = applicationContext as? TukriGatewayApp ?: return
         val diagnostics = app.container.diagnosticLogStore
+
+        // Step 1: Parse payload immediately before any telemetry refresh or disk I/O
         val validation = FcmWakeUpParser.parse(message.data)
         val origPriorityLabel = priorityLabel(message.originalPriority)
         val deliveredPriorityLabel = priorityLabel(message.priority)
         val deprioritized = message.originalPriority == RemoteMessage.PRIORITY_HIGH &&
             message.priority != RemoteMessage.PRIORITY_HIGH
         val sentAtMs = message.sentTime
-        val env = app.container.telemetryProvider.refresh().deepIdleSnapshot
+        val receivedAtMs = System.currentTimeMillis()
+        val wakeMessageId = message.messageId
 
         when (validation) {
             is FcmWakeUpValidation.Ignored -> {
+                val env = app.container.telemetryProvider.refresh().deepIdleSnapshot
                 diagnostics.logPush(
                     title = "FCM Payload Ignored",
                     summary = "${validation.reason} (origPriority=$origPriorityLabel, deliveredPriority=$deliveredPriorityLabel)",
@@ -84,6 +86,54 @@ class TukriFirebaseMessagingService : FirebaseMessagingService() {
                     message.priority == RemoteMessage.PRIORITY_HIGH ||
                     validation.isUrgentHint
 
+                runBlocking(Dispatchers.IO) {
+                    val settings = app.container.preferencesRepository.getSnapshot()
+                    val credResult = app.container.credentialStorage.loadCredentialsDetailed()
+                    val isPairedOrTransientDecryptFailure = credResult !is CredentialLoadResult.Absent
+
+                    // Step 2: Persist pending wake + priority metadata first (survives kills & Keystore errors)
+                    app.container.gatewayCoordinator.recordPendingWakeOnly(
+                        wakeMessageId = wakeMessageId,
+                        receivedAtEpochMs = receivedAtMs,
+                        originalPriority = origPriorityLabel,
+                        deliveredPriority = deliveredPriorityLabel,
+                        deprioritized = deprioritized
+                    )
+
+                    // Step 3: Post masked user-visible notification for HIGH wakes BEFORE enqueueing work
+                    if (isHighOrUrgent) {
+                        val activeForUrgentAlert = settings.gatewayEnabled &&
+                            isPairedOrTransientDecryptFailure &&
+                            !settings.lastTokenRevoked &&
+                            settings.urgentWakeNotificationsEnabled
+                        if (activeForUrgentAlert) {
+                            GatewayNotificationHelper.postUrgentWakeNotificationIfEligible(
+                                context = applicationContext,
+                                jobHintCount = validation.jobHintCount,
+                                diagnosticLogStore = diagnostics
+                            )
+                        } else {
+                            GatewayNotificationHelper.postDisabledGatewayHighWakeNotification(
+                                context = applicationContext,
+                                diagnosticLogStore = diagnostics
+                            )
+                        }
+                    }
+
+                    // Step 4: Enqueue sync work non-blocking
+                    app.container.gatewayCoordinator.onPushWakeUpReceived(
+                        originalPriority = origPriorityLabel,
+                        deliveredPriority = deliveredPriorityLabel,
+                        deprioritized = deprioritized,
+                        wakeMessageId = wakeMessageId,
+                        receivedAtEpochMs = receivedAtMs,
+                        alreadyPersisted = true,
+                        nonBlockingEnqueue = true
+                    )
+                }
+
+                // Step 5: Only AFTER persist + notify + enqueue, refresh telemetry and write diagnostics
+                val env = app.container.telemetryProvider.refresh().deepIdleSnapshot
                 diagnostics.logPush(
                     title = "FCM_WAKE_RECEIVED",
                     summary = "Validated ${validation.type} v${validation.version}" +
@@ -98,28 +148,9 @@ class TukriFirebaseMessagingService : FirebaseMessagingService() {
                 if (deprioritized) {
                     diagnostics.logPush(
                         title = "FCM_PRIORITY_DEPRIORITIZED",
-                        summary = "FCM downgraded a HIGH-priority wake-up to $deliveredPriorityLabel. Verify POST_NOTIFICATIONS permission, Urgent Wake channel importance, and Urgent Operational Notifications setting.",
+                        summary = "FCM downgraded a HIGH-priority wake-up to $deliveredPriorityLabel. Verify POST_NOTIFICATIONS permission, Urgent Wake channel importance (>= HIGH), and Urgent Operational Notifications setting.",
                         severity = DiagnosticSeverity.WARN,
                         payload = env.toSanitizedDiagnosticSummary()
-                    )
-                }
-
-                runBlocking(Dispatchers.IO) {
-                    val settings = app.container.preferencesRepository.getSnapshot()
-                    val isPaired = app.container.credentialStorage.loadCredentials() != null
-                    if (isHighOrUrgent && settings.gatewayEnabled && isPaired && !settings.lastTokenRevoked && settings.urgentWakeNotificationsEnabled) {
-                        // Post masked user-visible notification BEFORE scheduling network sync
-                        // to satisfy Android/FCM high-priority delivery rules.
-                        GatewayNotificationHelper.postUrgentWakeNotificationIfEligible(
-                            context = applicationContext,
-                            jobHintCount = validation.jobHintCount,
-                            diagnosticLogStore = diagnostics
-                        )
-                    }
-                    app.container.gatewayCoordinator.onPushWakeUpReceived(
-                        originalPriority = origPriorityLabel,
-                        deliveredPriority = deliveredPriorityLabel,
-                        deprioritized = deprioritized
                     )
                 }
             }

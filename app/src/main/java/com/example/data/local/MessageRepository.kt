@@ -135,9 +135,11 @@ class MessageRepository(
         val existingStatus = MessageStatus.fromWire(existing.status)
         val now = clock()
         val existingSeg = segmentDao.getByMessageId(messageId).firstOrNull { it.partIndex == partIndex }
-        // Idempotent guard: ignore duplicate sent callbacks for a segment already recorded or already terminal
+        val isRefinableUnknown = existingStatus == MessageStatus.UNKNOWN &&
+            existing.errorCode in REFINABLE_UNKNOWN_ERROR_CODES
+        // Idempotent guard: ignore duplicate sent callbacks for a segment already recorded or non-refinable terminal status
         if ((existingSeg?.sentSuccess == success && existingSeg.sentResultCode == resultCode) ||
-            existingStatus.isTerminal
+            (existingStatus.isTerminal && !isRefinableUnknown)
         ) {
             return existing
         }
@@ -247,22 +249,49 @@ class MessageRepository(
     }
 
     /**
+     * Records a temporary/pending carrier delivery status report (e.g., GSM TP-Status 0x20..0x3F).
+     * Does NOT finalize the message, does NOT mark delivery unavailable, and does NOT emit `delivered`.
+     */
+    suspend fun recordSegmentDeliveryPending(
+        messageId: String,
+        partIndex: Int,
+        tpStatus: Int
+    ): MessageRecordEntity? {
+        val existing = messageDao.getById(messageId) ?: return null
+        val existingStatus = MessageStatus.fromWire(existing.status)
+        if (existingStatus == MessageStatus.DELIVERED) return existing
+        addTimelineEvent(
+            messageId = messageId,
+            status = existingStatus,
+            title = "Segment ${partIndex + 1}/${existing.segmentCount} delivery pending",
+            detail = "Carrier reported temporary delivery status (TP-Status=0x%02X); awaiting final report.".format(tpStatus)
+        )
+        return existing
+    }
+
+    /**
      * Records a native SmsManager delivery PendingIntent callback for a specific segment.
      * Marks DELIVERED only when ALL segments confirm delivery.
-     * Preserves SENT if delivery reports are unavailable.
+     * Preserves SENT if delivery reports are unavailable or permanently failed.
+     * Allows late delivery callbacks to refine UNKNOWN rows caused by timeout or restart.
      */
     suspend fun recordSegmentDeliveryCallback(
         messageId: String,
         partIndex: Int,
         resultCode: Int,
-        delivered: Boolean
+        delivered: Boolean,
+        detailOverride: String? = null
     ): MessageRecordEntity? {
         val existing = messageDao.getById(messageId) ?: return null
+        val existingStatus = MessageStatus.fromWire(existing.status)
+        val isRefinableUnknown = existingStatus == MessageStatus.UNKNOWN &&
+            existing.errorCode in REFINABLE_UNKNOWN_ERROR_CODES
         val now = clock()
         val existingSeg = segmentDao.getByMessageId(messageId).firstOrNull { it.partIndex == partIndex }
-        // Idempotent guard: ignore duplicate delivery callbacks
+        // Idempotent guard: ignore duplicate delivery callbacks or non-refinable terminal states
         if ((existingSeg?.deliveredSuccess == delivered && existingSeg.deliveryResultCode == resultCode) ||
-            existing.status == MessageStatus.DELIVERED.wireValue
+            existingStatus == MessageStatus.DELIVERED ||
+            (existingStatus.isTerminal && !isRefinableUnknown)
         ) {
             return existing
         }
@@ -282,7 +311,7 @@ class MessageRepository(
             messageId = messageId,
             status = if (delivered) MessageStatus.DELIVERED else MessageStatus.SENT,
             title = "Segment ${partIndex + 1}/${existing.segmentCount} delivery report",
-            detail = if (delivered) {
+            detail = detailOverride ?: if (delivered) {
                 "Network confirmed handset delivery."
             } else {
                 "Delivery confirmation unavailable or negative (resultCode=$resultCode); sent state preserved."
@@ -298,14 +327,17 @@ class MessageRepository(
             deliveredOkCount == expectedCount -> {
                 existing.copy(
                     status = MessageStatus.DELIVERED.wireValue,
+                    sentParts = existing.sentParts.coerceAtLeast(expectedCount),
                     deliveredParts = deliveredOkCount,
                     deliveredAtEpochMs = now,
                     deliveryConfirmationStatus = DeliveryConfirmationStatus.CONFIRMED.name,
+                    errorCode = null,
+                    errorMessage = null,
                     updatedAtEpochMs = now
                 )
             }
             deliveryFailedCount > 0 -> {
-                // Preserve SENT state and mark delivery confirmation unavailable
+                // Preserve SENT state (or existing non-delivered state) and mark delivery confirmation unavailable
                 existing.copy(
                     deliveredParts = deliveredOkCount,
                     deliveryConfirmationStatus = DeliveryConfirmationStatus.UNAVAILABLE.name,
@@ -379,15 +411,45 @@ class MessageRepository(
         pendingEventDao.recordUploadFailure(eventId, clock(), error)
     }
 
+    suspend fun markRemoteEventRejected(eventId: String, error: String) {
+        pendingEventDao.markRejected(eventId, clock(), error)
+    }
+
+    /**
+     * Clears sensitive remote message content (`messageBody` and raw `recipientE164`) from Room
+     * once a terminal event (`delivered`, `failed`, or `unknown`) has been uploaded to the backend,
+     * preserving `maskedRecipient` and the body length.
+     */
+    suspend fun redactRemoteMessageContentIfTerminal(messageId: String, uploadedStatusWire: String) {
+        if (uploadedStatusWire !in TERMINAL_UPLOAD_STATUSES) return
+        val existing = messageDao.getById(messageId) ?: return
+        if (existing.source != MessageSource.REMOTE.wireValue) return
+        if (existing.recipientE164.isEmpty() && existing.messageBody.startsWith(REDACTED_BODY_PREFIX)) return
+        val bodyLength = existing.messageBody.length
+        messageDao.clearRemoteMessageContent(
+            messageId = messageId,
+            clearedBody = "$REDACTED_BODY_PREFIX$bodyLength chars]",
+            updatedAtEpochMs = clock()
+        )
+    }
+
     /**
      * Process-restart crash recovery:
-     * Any message whose durable dispatch-intent marker was committed BEFORE process death
-     * and never reached a terminal callback is transitioned to UNKNOWN and NEVER auto-resent.
+     * Only touches committed SUBMITTING rows that were committed BEFORE [processStartWallTimeMs]
+     * AND are older than [timeoutMs] (default 90s), so live in-flight SMS dispatches in the current
+     * process are never clobbered while waiting for their native SmsManager sent callback.
      */
-    suspend fun recoverInterruptedDispatches(): List<MessageRecordEntity> {
-        val interrupted = messageDao.getInFlightCommittedMessages()
-        val recovered = mutableListOf<MessageRecordEntity>()
+    suspend fun recoverInterruptedDispatches(
+        processStartWallTimeMs: Long = Long.MAX_VALUE,
+        timeoutMs: Long = com.example.domain.SafetyLimits.SUBMISSION_CALLBACK_TIMEOUT_MS
+    ): List<MessageRecordEntity> {
         val now = clock()
+        val cutoff = now - timeoutMs
+        val interrupted = messageDao.getInFlightCommittedMessagesBefore(
+            processStartWallMs = processStartWallTimeMs,
+            cutoffEpochMs = cutoff
+        )
+        val recovered = mutableListOf<MessageRecordEntity>()
         for (msg in interrupted) {
             val updated = msg.copy(
                 status = MessageStatus.UNKNOWN.wireValue,
@@ -401,7 +463,7 @@ class MessageRepository(
                 messageId = updated.id,
                 status = MessageStatus.UNKNOWN,
                 title = "Process restart recovery",
-                detail = "App restarted after durable dispatch intent was committed. Marked UNKNOWN to prevent duplicate SMS submission."
+                detail = "App restarted after durable dispatch intent was committed before process start (> ${timeoutMs / 1000}s old). Marked UNKNOWN to prevent duplicate SMS submission."
             )
             if (updated.source == MessageSource.REMOTE.wireValue && updated.jobId != null && updated.attemptId != null) {
                 enqueueRemoteEvent(
@@ -492,7 +554,25 @@ class MessageRepository(
         return messageDao.pruneLocalMessagesOlderThan(cutoff)
     }
 
+    suspend fun pruneRemoteHistory(retentionDays: Int = com.example.domain.SafetyLimits.REMOTE_HISTORY_RETENTION_DAYS): Int {
+        val cutoff = clock() - retentionDays.toLong() * 24L * 60L * 60L * 1000L
+        return messageDao.pruneRemoteMessagesOlderThan(cutoff)
+    }
+
     suspend fun clearLocalHistory(): Int = messageDao.clearLocalMessages()
+
+    companion object {
+        const val REDACTED_BODY_PREFIX = "[cleared "
+        private val TERMINAL_UPLOAD_STATUSES = setOf(
+            MessageStatus.DELIVERED.wireValue,
+            MessageStatus.FAILED.wireValue,
+            MessageStatus.UNKNOWN.wireValue
+        )
+        private val REFINABLE_UNKNOWN_ERROR_CODES = setOf(
+            GatewayErrorCode.CALLBACK_TIMEOUT.wireCode,
+            GatewayErrorCode.UNKNOWN_SUBMISSION_OUTCOME.wireCode
+        )
+    }
 
     private fun startOfTodayUtcEpochMs(): Long {
         val nowInstant = Instant.ofEpochMilli(clock())

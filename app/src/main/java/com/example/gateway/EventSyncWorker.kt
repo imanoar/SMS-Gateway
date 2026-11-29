@@ -36,28 +36,20 @@ class EventSyncWorker(
             summary = "EventSyncWorker started (id=$shortId, state=RUNNING, attempt=$attempt) uploading pending remote SMS events."
         )
 
-        coordinator.runCrashAndTimeoutRecovery()
         val uploaded = coordinator.flushPendingRemoteEvents()
         val remaining = app.container.messageRepository.getPendingRemoteEvents()
-        val retryableRemaining = remaining.count { ev ->
-            ev.lastError?.startsWith(GatewayCoordinator.UNEXPECTED_CONFLICT_PREFIX) != true
-        }
 
-        return if (retryableRemaining == 0) {
+        return if (remaining.isEmpty()) {
             diagnostics.logService(
                 title = "EventSyncWorker Complete",
-                summary = if (remaining.isEmpty()) {
-                    "Uploaded $uploaded pending event(s); event queue is empty."
-                } else {
-                    "Uploaded $uploaded event(s); ${remaining.size} unexpected HTTP 409 conflict(s) retained for operator review."
-                },
-                severity = if (remaining.isEmpty()) DiagnosticSeverity.INFO else DiagnosticSeverity.WARN
+                summary = "Uploaded $uploaded pending event(s); event queue is empty.",
+                severity = DiagnosticSeverity.INFO
             )
             Result.success()
         } else {
             diagnostics.logService(
                 title = "WORK_BLOCKED_OR_DELAYED",
-                summary = "EventSyncWorker id=$shortId attempt=$attempt deferred: uploaded $uploaded; $retryableRemaining retryable event(s) pending.",
+                summary = "EventSyncWorker id=$shortId attempt=$attempt deferred: uploaded $uploaded; ${remaining.size} retryable event(s) pending.",
                 severity = DiagnosticSeverity.WARN
             )
             Result.retry()
@@ -78,7 +70,7 @@ class EventSyncWorker(
             try {
                 WorkManager.getInstance(context).enqueueUniqueWork(
                     UNIQUE_WORK_NAME,
-                    ExistingWorkPolicy.REPLACE,
+                    ExistingWorkPolicy.APPEND_OR_REPLACE,
                     request
                 )
             } catch (_: Exception) {

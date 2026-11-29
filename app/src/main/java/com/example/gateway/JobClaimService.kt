@@ -6,6 +6,7 @@ import com.example.data.network.ApiResult
 import com.example.data.network.BeginJobRequest
 import com.example.data.network.BeginJobResponseData
 import com.example.data.network.GatewayApi
+import com.example.data.network.ReleaseJobRequest
 import com.example.data.network.RemoteJobDto
 import com.example.data.prefs.AppPreferencesRepository
 import com.example.data.prefs.AppSettings
@@ -27,6 +28,7 @@ import com.example.security.PairedCredentials
 import com.example.telephony.SmsDispatchResult
 import com.example.telephony.SmsDispatcher
 import com.example.telephony.TelemetryProvider
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.Instant
@@ -86,7 +88,10 @@ class JobClaimService(
     private val onSmsSubmitted: (Long) -> Unit = {},
     private val onApiFailure: (ApiResult.Failure) -> Unit,
     private val onFlushPendingEvents: suspend () -> Int,
-    private val clock: () -> Long = { System.currentTimeMillis() }
+    private val onBeginUnconfirmedNeedsSync: () -> Unit = {},
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val beginRetryBudgetMs: Long = DEFAULT_BEGIN_RETRY_BUDGET_MS,
+    private val beginRetryBaseDelayMs: Long = DEFAULT_BEGIN_RETRY_BASE_DELAY_MS
 ) {
     private val jobProcessingMutex = Mutex()
     private val dispatchedAttemptKeys = mutableSetOf<String>()
@@ -209,9 +214,15 @@ class JobClaimService(
             val diagTitle = when (errorCode) {
                 GatewayErrorCode.UNSUPPORTED_JOB_MODE -> "Unsupported Non-Real Job Rejected"
                 GatewayErrorCode.INVALID_RECIPIENT -> "Recipient Validation Failure"
-                GatewayErrorCode.MISSING_SMS_PERMISSION, GatewayErrorCode.SMS_PERMISSION_DENIED -> "Missing SMS Permission"
-                GatewayErrorCode.NO_MOBILE_NETWORK, GatewayErrorCode.RADIO_DISABLED -> "No Mobile Service"
+                GatewayErrorCode.MISSING_SMS_PERMISSION,
+                GatewayErrorCode.SMS_PERMISSION_DENIED,
+                GatewayErrorCode.SMS_PERMISSION_MISSING -> "Missing SMS Permission"
+                GatewayErrorCode.NO_MOBILE_NETWORK,
+                GatewayErrorCode.NO_SERVICE,
+                GatewayErrorCode.RADIO_DISABLED,
+                GatewayErrorCode.AIRPLANE_MODE -> "No Mobile Service"
                 GatewayErrorCode.SIM_UNAVAILABLE -> "Selected SIM Unavailable"
+                GatewayErrorCode.CLOCK_UNTRUSTED -> "Server Clock Untrusted"
                 else -> "Pre-Begin Safety Gate Blocked"
             }
             diagnosticLogStore.logTelephony(
@@ -219,7 +230,15 @@ class JobClaimService(
                 summary = "Remote job ${job.jobId.take(8)}: $detail",
                 severity = DiagnosticSeverity.WARN
             )
-            failRemoteJobBeforeSms(claimedRecord, terminalStatus, errorCode, detail, reportToBackend = false)
+            releaseClaimBeforeBegin(
+                creds = creds,
+                api = api,
+                record = claimedRecord,
+                releaseErrorCode = mapReleaseErrorCode(errorCode),
+                fallbackStatus = terminalStatus,
+                fallbackErrorCode = errorCode,
+                detail = detail
+            )
             return
         }
 
@@ -228,12 +247,15 @@ class JobClaimService(
         val segmentCountForBegin = smsDispatcher.divideAndCountSegments(job.message, dispatchSim.subscriptionId)
 
         if (segmentCountForBegin < 1 || segmentCountForBegin > SafetyLimits.MAX_SMS_SEGMENTS) {
-            failRemoteJobBeforeSms(
-                claimedRecord,
-                MessageStatus.FAILED,
-                GatewayErrorCode.SEGMENT_LIMIT_EXCEEDED,
-                "Native segmentation produced $segmentCountForBegin parts (allowed 1..${SafetyLimits.MAX_SMS_SEGMENTS}).",
-                reportToBackend = false
+            val detail = "Native segmentation produced $segmentCountForBegin parts (allowed 1..${SafetyLimits.MAX_SMS_SEGMENTS})."
+            releaseClaimBeforeBegin(
+                creds = creds,
+                api = api,
+                record = claimedRecord,
+                releaseErrorCode = GatewayErrorCode.SEGMENT_COUNT_INVALID.wireCode,
+                fallbackStatus = MessageStatus.FAILED,
+                fallbackErrorCode = GatewayErrorCode.SEGMENT_COUNT_INVALID,
+                detail = detail
             )
             return
         }
@@ -247,39 +269,40 @@ class JobClaimService(
         }
 
         // Request authoritative server-side recipient & dispatch authorization via POST /api/v1/devices/jobs/{jobId}/begin
+        // Retry with the exact same BeginJobRequest up to 2 more times within ~8s budget on network/timeout/5xx errors.
         diagnosticLogStore.logTelephony(
             title = "Requesting Server-Side /begin Authorization",
             summary = "Job ${job.jobId.take(8)} • To=$maskedRecipient • slot=$simSlotForApi • $segmentCountForBegin seg • /begin is sole recipient authority."
         )
 
-        val beginResult = api.beginJob(
-            baseUrl = creds.backendBaseUrl,
-            deviceToken = creds.deviceToken,
+        val beginRequest = BeginJobRequest(
+            attemptId = job.attemptId,
+            segmentCount = segmentCountForBegin,
+            simSlot = simSlotForApi
+        )
+        val beginResult = executeBeginWithRetry(
+            creds = creds,
+            api = api,
             jobId = job.jobId,
-            request = BeginJobRequest(
-                attemptId = job.attemptId,
-                segmentCount = segmentCountForBegin,
-                simSlot = simSlotForApi
-            )
+            request = beginRequest
         )
 
         val beginData = when (beginResult) {
             is ApiResult.Failure -> {
                 onApiFailure(beginResult)
-                if (beginResult.isNetworkError) {
-                    val record = claimedRecord.copy(
-                        status = MessageStatus.CANCELLED.wireValue,
-                        errorCode = beginResult.code,
-                        errorMessage = "Begin authorization response lost before SMS submission. No SMS was dispatched.",
-                        updatedAtEpochMs = clock()
+                if (isRetryableBeginFailure(beginResult)) {
+                    // Begin was never confirmed and NO dispatch intent was committed:
+                    // never send SMS, release the claim with BEGIN_UNCONFIRMED, and schedule an expedited sync.
+                    releaseClaimBeforeBegin(
+                        creds = creds,
+                        api = api,
+                        record = claimedRecord,
+                        releaseErrorCode = GatewayErrorCode.BEGIN_UNCONFIRMED.wireCode,
+                        fallbackStatus = MessageStatus.CANCELLED,
+                        fallbackErrorCode = GatewayErrorCode.BEGIN_UNCONFIRMED,
+                        detail = "Begin authorization could not be confirmed after retries (${beginResult.code}). SMS was NOT submitted."
                     )
-                    messageRepository.updateMessage(record)
-                    messageRepository.addTimelineEvent(
-                        messageId = job.jobId,
-                        status = MessageStatus.CANCELLED,
-                        title = "Begin authorization uncertain",
-                        detail = "Network failure during /begin. SMS was NOT submitted; safe to reconcile with backend."
-                    )
+                    onBeginUnconfirmedNeedsSync()
                 } else {
                     diagnosticLogStore.logTelephony(
                         title = "Backend /begin Rejected",
@@ -515,6 +538,13 @@ class JobClaimService(
                 "Production V2 gateway rejects non-real job mode '${job.mode}'."
             )
         }
+        if (backendConfig.serverClockOffsetMs == null) {
+            return Triple(
+                MessageStatus.RELEASED,
+                GatewayErrorCode.CLOCK_UNTRUSTED,
+                GatewayErrorCode.CLOCK_UNTRUSTED.defaultMessage
+            )
+        }
         if (!isDeadlineValidWithMargin(expiresAtMs)) {
             return Triple(MessageStatus.EXPIRED, GatewayErrorCode.EXPIRED_JOB, "Job expired at ${job.expiresAt}.")
         }
@@ -640,15 +670,171 @@ class JobClaimService(
         return null
     }
 
-    private fun estimatedServerNowMs(): Long {
-        val offset = sessionStatusProvider().backendConfig.serverClockOffsetMs ?: 0L
+    private fun estimatedServerNowMs(): Long? {
+        val offset = sessionStatusProvider().backendConfig.serverClockOffsetMs ?: return null
         return clock() + offset
     }
 
     private fun isDeadlineValidWithMargin(deadlineEpochMs: Long?): Boolean {
         if (deadlineEpochMs == null) return false
+        val serverNow = estimatedServerNowMs() ?: return false
         val marginMs = sessionStatusProvider().backendConfig.clockUncertaintyMs.coerceAtLeast(0L)
-        return (estimatedServerNowMs() + marginMs) < deadlineEpochMs
+        return (serverNow + marginMs) < deadlineEpochMs
+    }
+
+    private suspend fun executeBeginWithRetry(
+        creds: PairedCredentials,
+        api: GatewayApi,
+        jobId: String,
+        request: BeginJobRequest
+    ): ApiResult<BeginJobResponseData> {
+        val startMs = clock()
+        var lastResult: ApiResult<BeginJobResponseData>? = null
+        for (attempt in 1..MAX_BEGIN_ATTEMPTS) {
+            val result = api.beginJob(
+                baseUrl = creds.backendBaseUrl,
+                deviceToken = creds.deviceToken,
+                jobId = jobId,
+                request = request
+            )
+            lastResult = result
+            if (result is ApiResult.Success) {
+                return result
+            }
+            val failure = result as ApiResult.Failure
+            if (!isRetryableBeginFailure(failure)) {
+                return failure
+            }
+            val elapsed = clock() - startMs
+            if (attempt >= MAX_BEGIN_ATTEMPTS || elapsed >= beginRetryBudgetMs) {
+                break
+            }
+            diagnosticLogStore.logTelephony(
+                title = "Retrying /begin Authorization",
+                summary = "Job ${jobId.take(8)} /begin attempt $attempt/$MAX_BEGIN_ATTEMPTS failed (${failure.code}); retrying with identical request.",
+                severity = DiagnosticSeverity.WARN
+            )
+            val delayMs = (beginRetryBaseDelayMs * attempt).coerceAtMost((beginRetryBudgetMs - elapsed).coerceAtLeast(0L))
+            if (delayMs > 0L) {
+                delay(delayMs)
+            }
+        }
+        return lastResult ?: ApiResult.Failure(
+            code = GatewayErrorCode.BEGIN_UNCONFIRMED.wireCode,
+            message = GatewayErrorCode.BEGIN_UNCONFIRMED.defaultMessage,
+            isNetworkError = true
+        )
+    }
+
+    private fun isRetryableBeginFailure(failure: ApiResult.Failure): Boolean {
+        if (failure.isNetworkError || failure.httpStatus == null) return true
+        return failure.httpStatus == 408 || failure.httpStatus == 429 || failure.httpStatus >= 500
+    }
+
+    private fun mapReleaseErrorCode(errorCode: GatewayErrorCode): String = when (errorCode) {
+        GatewayErrorCode.MISSING_SMS_PERMISSION,
+        GatewayErrorCode.SMS_PERMISSION_DENIED,
+        GatewayErrorCode.SMS_PERMISSION_MISSING -> GatewayErrorCode.SMS_PERMISSION_MISSING.wireCode
+        GatewayErrorCode.NO_MOBILE_NETWORK,
+        GatewayErrorCode.NO_SERVICE -> GatewayErrorCode.NO_SERVICE.wireCode
+        GatewayErrorCode.RADIO_DISABLED,
+        GatewayErrorCode.AIRPLANE_MODE -> GatewayErrorCode.AIRPLANE_MODE.wireCode
+        GatewayErrorCode.SEGMENT_LIMIT_EXCEEDED,
+        GatewayErrorCode.EMPTY_MESSAGE,
+        GatewayErrorCode.SEGMENT_COUNT_INVALID -> GatewayErrorCode.SEGMENT_COUNT_INVALID.wireCode
+        else -> errorCode.wireCode
+    }
+
+    /**
+     * Releases a claimed job strictly BEFORE `/begin` succeeded (never after dispatch intent).
+     * Handles 200 (released), 409 CLAIM_MISMATCH (no-op), 404 (older backend fallback),
+     * 422 INVALID_INPUT (bug log), and 429 RATE_LIMITED gracefully.
+     */
+    private suspend fun releaseClaimBeforeBegin(
+        creds: PairedCredentials,
+        api: GatewayApi,
+        record: MessageRecordEntity,
+        releaseErrorCode: String,
+        fallbackStatus: MessageStatus,
+        fallbackErrorCode: GatewayErrorCode,
+        detail: String
+    ) {
+        val jobId = record.jobId
+        val attemptId = record.attemptId
+        if (jobId.isNullOrBlank() || attemptId.isNullOrBlank() || record.dispatchIntentCommitted) {
+            failRemoteJobBeforeSms(record, fallbackStatus, fallbackErrorCode, detail, reportToBackend = false)
+            return
+        }
+
+        val releaseResult = api.releaseJob(
+            baseUrl = creds.backendBaseUrl,
+            deviceToken = creds.deviceToken,
+            jobId = jobId,
+            request = ReleaseJobRequest(
+                attemptId = attemptId,
+                errorCode = releaseErrorCode
+            )
+        )
+
+        when (releaseResult) {
+            is ApiResult.Success -> {
+                diagnosticLogStore.logService(
+                    title = "JOB_RELEASED",
+                    summary = "Released job ${jobId.take(8)} before dispatch (errorCode=$releaseErrorCode, status=${releaseResult.data.status})."
+                )
+                failRemoteJobBeforeSms(
+                    record = record,
+                    status = MessageStatus.RELEASED,
+                    errorCode = fallbackErrorCode,
+                    detail = "$detail Claim released to backend ($releaseErrorCode).",
+                    reportToBackend = false
+                )
+            }
+            is ApiResult.Failure -> {
+                when {
+                    releaseResult.httpStatus == 409 || releaseResult.code == "CLAIM_MISMATCH" -> {
+                        diagnosticLogStore.logService(
+                            title = "Release Claim Mismatch",
+                            summary = "Backend reported 409 CLAIM_MISMATCH on release for job ${jobId.take(8)}; taking no further action.",
+                            severity = DiagnosticSeverity.WARN
+                        )
+                        failRemoteJobBeforeSms(record, MessageStatus.RELEASED, fallbackErrorCode, detail, reportToBackend = false)
+                    }
+                    releaseResult.httpStatus == 404 -> {
+                        diagnosticLogStore.logService(
+                            title = "Release Endpoint Unavailable (404)",
+                            summary = "Backend does not support /release yet; letting claim lapse for job ${jobId.take(8)} ($releaseErrorCode)."
+                        )
+                        failRemoteJobBeforeSms(record, fallbackStatus, fallbackErrorCode, detail, reportToBackend = false)
+                    }
+                    releaseResult.httpStatus == 422 || releaseResult.code == "INVALID_INPUT" -> {
+                        diagnosticLogStore.logService(
+                            title = "Release Request Rejected (422 INVALID_INPUT)",
+                            summary = "Client bug releasing job ${jobId.take(8)} ($releaseErrorCode): ${releaseResult.message}. Letting claim lapse.",
+                            severity = DiagnosticSeverity.ERROR
+                        )
+                        failRemoteJobBeforeSms(record, fallbackStatus, fallbackErrorCode, detail, reportToBackend = false)
+                    }
+                    releaseResult.httpStatus == 429 || releaseResult.isRateLimited -> {
+                        onApiFailure(releaseResult)
+                        diagnosticLogStore.logService(
+                            title = "Release Rate-Limited (429)",
+                            summary = "Rate-limited releasing job ${jobId.take(8)}; letting claim lapse.",
+                            severity = DiagnosticSeverity.WARN
+                        )
+                        failRemoteJobBeforeSms(record, fallbackStatus, fallbackErrorCode, detail, reportToBackend = false)
+                    }
+                    else -> {
+                        diagnosticLogStore.logService(
+                            title = "Release Request Failed",
+                            summary = "Release for job ${jobId.take(8)} failed (${releaseResult.code}); letting claim lapse.",
+                            severity = DiagnosticSeverity.WARN
+                        )
+                        failRemoteJobBeforeSms(record, fallbackStatus, fallbackErrorCode, detail, reportToBackend = false)
+                    }
+                }
+            }
+        }
     }
 
     private suspend fun failRemoteJobBeforeSms(
@@ -695,5 +881,11 @@ class JobClaimService(
         } catch (_: Exception) {
             null
         }
+    }
+
+    companion object {
+        const val MAX_BEGIN_ATTEMPTS = 3
+        const val DEFAULT_BEGIN_RETRY_BUDGET_MS = 8_000L
+        const val DEFAULT_BEGIN_RETRY_BASE_DELAY_MS = 250L
     }
 }

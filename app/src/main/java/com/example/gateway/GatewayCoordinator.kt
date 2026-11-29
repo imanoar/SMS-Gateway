@@ -1,5 +1,8 @@
 package com.example.gateway
 
+import android.os.Build
+import com.example.BuildConfig
+import com.example.TukriGatewayApp
 import com.example.data.local.MessageRepository
 import com.example.data.network.ApiResult
 import com.example.data.network.BackendUrlValidator
@@ -8,6 +11,8 @@ import com.example.data.network.GatewaySyncRequest
 import com.example.data.network.HealthData
 import com.example.data.network.JobEventRequest
 import com.example.data.network.PairDeviceRequest
+import com.example.data.network.SyncDiagnosticsDto
+import com.example.data.network.SyncWakeEchoDto
 import com.example.data.prefs.AppPreferencesRepository
 import com.example.data.prefs.AppSettings
 import com.example.diagnostics.DiagnosticLogStore
@@ -17,6 +22,7 @@ import com.example.domain.BackendRuntimeConfig
 import com.example.domain.BackgroundWorkerHealth
 import com.example.domain.ConnectionEvaluationInput
 import com.example.domain.ConnectionStatusEvaluator
+import com.example.domain.DeviceTelemetry
 import com.example.domain.GatewayErrorCode
 import com.example.domain.GatewaySessionStatus
 import com.example.domain.MessageStatus
@@ -25,6 +31,7 @@ import com.example.domain.SafetyLimits
 import com.example.domain.SyncReason
 import com.example.push.PushRegistrationManager
 import com.example.push.PushSyncOutcome
+import com.example.security.CredentialLoadResult
 import com.example.security.CredentialStorage
 import com.example.security.PairedCredentials
 import com.example.telephony.SmsDispatcher
@@ -83,14 +90,18 @@ class GatewayCoordinator(
     private val workScheduler: BackgroundWorkScheduler,
     private val diagnosticLogStore: DiagnosticLogStore,
     private val clock: () -> Long = { System.currentTimeMillis() },
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val processStartWallTimeProvider: () -> Long = { TukriGatewayApp.processStartWallTimeMs }
 ) {
     private val startupRestoreMutex = Mutex()
     private val syncCycleMutex = Mutex()
     private val eventUploadMutex = Mutex()
     private val startupRestored = AtomicBoolean(false)
+    private val crashRecoveryDone = AtomicBoolean(false)
     private val pendingWakeUpRequested = AtomicBoolean(false)
     private val lastForegroundRefreshEpochMs = AtomicLong(0L)
+    private val syncExtensionsUnsupportedUntilEpochMs = AtomicLong(0L)
+    private val lastForcedPushReRegEpochMs = AtomicLong(0L)
 
     @Volatile
     private var sessionToken: Long = 0L
@@ -128,6 +139,9 @@ class GatewayCoordinator(
             scope.launch { handleApiFailure(failure) }
         },
         onFlushPendingEvents = ::flushPendingRemoteEvents,
+        onBeginUnconfirmedNeedsSync = {
+            scope.launch { scheduleBeginUnconfirmedRetrySync() }
+        },
         clock = clock
     )
 
@@ -191,12 +205,23 @@ class GatewayCoordinator(
         runCrashAndTimeoutRecovery()
         val settings = preferencesRepository.getSnapshot()
         messageRepository.pruneLocalHistory(settings.localHistoryRetentionDays)
+        messageRepository.pruneRemoteHistory(SafetyLimits.REMOTE_HISTORY_RETENTION_DAYS)
         telemetryProvider.setSelectedSubscriptionId(settings.selectedSimSubscriptionId)
 
-        val creds = credentialStorage.loadCredentials()
-        val effectiveEnabled = settings.gatewayEnabled && creds != null && !settings.lastTokenRevoked
-        if (settings.gatewayEnabled && (creds == null || settings.lastTokenRevoked)) {
+        val credResult = credentialStorage.loadCredentialsDetailed()
+        val creds = (credResult as? CredentialLoadResult.Loaded)?.credentials
+        val decryptFailed = credResult is CredentialLoadResult.DecryptFailed
+        val isPairedOrTransientDecrypt = creds != null || decryptFailed
+        val effectiveEnabled = settings.gatewayEnabled && isPairedOrTransientDecrypt && !settings.lastTokenRevoked
+        if (settings.gatewayEnabled && (credResult is CredentialLoadResult.Absent || settings.lastTokenRevoked)) {
             preferencesRepository.setGatewayEnabled(false)
+        }
+        if (decryptFailed) {
+            diagnosticLogStore.logService(
+                title = "Keystore Decrypt Failure (Transient)",
+                summary = "Unable to decrypt device credentials during startup restore; preserving gatewayEnabled=${settings.gatewayEnabled} and pending wake state.",
+                severity = DiagnosticSeverity.ERROR
+            )
         }
 
         pushRegistrationManager.refreshHealthSnapshot()
@@ -204,7 +229,7 @@ class GatewayCoordinator(
         val workSnapshot = workScheduler.inspectWorkStatus()
         val now = clock()
         val evaluated = evaluateConnectionState(
-            isPaired = creds != null,
+            isPaired = isPairedOrTransientDecrypt,
             tokenRevoked = settings.lastTokenRevoked,
             gatewayEnabled = effectiveEnabled,
             isSyncing = _sessionStatus.value.isSyncing,
@@ -222,8 +247,8 @@ class GatewayCoordinator(
         _sessionStatus.update { current ->
             current.copy(
                 gatewayEnabled = effectiveEnabled,
-                isPaired = creds != null,
-                deviceId = creds?.deviceId,
+                isPaired = isPairedOrTransientDecrypt,
+                deviceId = creds?.deviceId ?: current.deviceId,
                 tokenRevoked = settings.lastTokenRevoked,
                 isConnected = evaluated.isHealthyForIdle,
                 connectionState = evaluated.state,
@@ -261,6 +286,8 @@ class GatewayCoordinator(
                     lastFcmOriginalPriority = settings.lastFcmOriginalPriority,
                     lastFcmDeliveredPriority = settings.lastFcmDeliveredPriority,
                     lastFcmDeprioritized = settings.lastFcmDeprioritized,
+                    deprioritizedCount = settings.deprioritizedCount,
+                    lastDeprioritizedAtEpochMs = settings.lastDeprioritizedAtEpochMs,
                     lastWorkExpeditedRequested = settings.lastWorkExpeditedRequested,
                     lastDeletedMessagesEpochMs = settings.lastDeletedMessagesEpochMs,
                     lastWorkSummary = if (current.isSyncing) {
@@ -532,14 +559,19 @@ class GatewayCoordinator(
     }
 
     suspend fun runCrashAndTimeoutRecovery() {
-        val recovered = messageRepository.recoverInterruptedDispatches()
-        if (recovered.isNotEmpty()) {
-            diagnosticLogStore.logService(
-                title = "Crash Recovery Completed",
-                summary = "Transitioned ${recovered.size} interrupted dispatch(es) to UNKNOWN without resending.",
-                severity = DiagnosticSeverity.WARN
+        if (crashRecoveryDone.compareAndSet(false, true)) {
+            val recovered = messageRepository.recoverInterruptedDispatches(
+                processStartWallTimeMs = processStartWallTimeProvider(),
+                timeoutMs = SafetyLimits.SUBMISSION_CALLBACK_TIMEOUT_MS
             )
-            workScheduler.enqueueEventSync()
+            if (recovered.isNotEmpty()) {
+                diagnosticLogStore.logService(
+                    title = "Crash Recovery Completed",
+                    summary = "Transitioned ${recovered.size} interrupted dispatch(es) to UNKNOWN without resending.",
+                    severity = DiagnosticSeverity.WARN
+                )
+                workScheduler.enqueueEventSync()
+            }
         }
         val timedOutSubmissions = messageRepository.resolveTimedOutSubmissions(SafetyLimits.SUBMISSION_CALLBACK_TIMEOUT_MS)
         if (timedOutSubmissions.isNotEmpty()) {
@@ -623,7 +655,7 @@ class GatewayCoordinator(
             request = PairDeviceRequest(
                 pairingCode = pairingCode.trim(),
                 deviceName = cleanName,
-                appVersion = SafetyLimits.APP_VERSION
+                appVersion = BuildConfig.VERSION_NAME
             )
         )
 
@@ -793,7 +825,7 @@ class GatewayCoordinator(
                     baseUrl = creds.backendBaseUrl,
                     deviceToken = creds.deviceToken,
                     request = GatewaySyncRequest(
-                        appVersion = SafetyLimits.APP_VERSION,
+                        appVersion = BuildConfig.VERSION_NAME,
                         batteryLevel = telemetry.batteryLevel.takeIf { it in 0..100 },
                         smsPermission = telemetry.smsPermissionGranted,
                         ready = false,
@@ -837,43 +869,94 @@ class GatewayCoordinator(
     }
 
     /**
+     * Step 2 of strict FCM onMessageReceived order (A8):
+     * Persists priority counters, deprioritization counts, and durable pending wake (including B2 wake echo
+     * fields) before notification display or WorkManager enqueue, even if Keystore decrypt fails transiently.
+     */
+    suspend fun recordPendingWakeOnly(
+        wakeMessageId: String?,
+        receivedAtEpochMs: Long,
+        originalPriority: String,
+        deliveredPriority: String,
+        deprioritized: Boolean
+    ) {
+        pushRegistrationManager.recordWakeUpTimestamp(receivedAtEpochMs)
+        preferencesRepository.recordFcmPriorityMetrics(
+            originalPriority = originalPriority,
+            deliveredPriority = deliveredPriority,
+            deprioritized = deprioritized,
+            epochMs = receivedAtEpochMs
+        )
+        val settings = preferencesRepository.getSnapshot()
+        _sessionStatus.update {
+            it.copy(
+                workerHealth = it.workerHealth.copy(
+                    lastFcmOriginalPriority = originalPriority,
+                    lastFcmDeliveredPriority = deliveredPriority,
+                    lastFcmDeprioritized = deprioritized,
+                    deprioritizedCount = settings.deprioritizedCount,
+                    lastDeprioritizedAtEpochMs = settings.lastDeprioritizedAtEpochMs
+                )
+            )
+        }
+        val credResult = credentialStorage.loadCredentialsDetailed()
+        if (!settings.gatewayEnabled || credResult is CredentialLoadResult.Absent || settings.lastTokenRevoked) {
+            return
+        }
+        preferencesRepository.markPendingWakeUp(
+            reason = SyncReason.PUSH,
+            epochMs = receivedAtEpochMs,
+            wakeMessageId = wakeMessageId,
+            originalPriority = originalPriority,
+            deliveredPriority = deliveredPriority
+        )
+        pendingWakeUpRequested.set(true)
+        _sessionStatus.update {
+            it.copy(workerHealth = it.workerHealth.copy(lastWakePersistedEpochMs = receivedAtEpochMs))
+        }
+    }
+
+    /**
      * Called by [TukriFirebaseMessagingService] when a valid `sms_jobs_available` v2 wake-up arrives.
      * Operates completely independently of any open Activity or ViewModel.
-     *
-     * Race-free & crash-safe pipeline:
-     * 1. Ensures startup state is restored without blocking or clobbering active syncs.
-     * 2. Persists `pendingWakeUpSync = true` + `pendingWakeUpAtEpochMs` in DataStore FIRST (`WAKE_PERSISTED`).
-     * 3. Enqueues unique WorkManager work (`enqueueContinuationSync` if mutex locked, else `enqueueImmediateSync`),
-     *    breaking out of any blocked/failed/backoff-delayed chains automatically.
-     * 4. Records enqueue outcome (`WORK_ENQUEUE_SUCCEEDED` or `WORK_BLOCKED_OR_DELAYED`).
      */
     suspend fun onPushWakeUpReceived(
         originalPriority: String? = null,
         deliveredPriority: String? = null,
-        deprioritized: Boolean = false
+        deprioritized: Boolean = false,
+        wakeMessageId: String? = null,
+        receivedAtEpochMs: Long? = null,
+        alreadyPersisted: Boolean = false,
+        nonBlockingEnqueue: Boolean = false
     ) {
-        val now = clock()
-        pushRegistrationManager.recordWakeUpTimestamp(now)
-        if (originalPriority != null && deliveredPriority != null) {
-            preferencesRepository.recordFcmPriorityMetrics(
-                originalPriority = originalPriority,
-                deliveredPriority = deliveredPriority,
-                deprioritized = deprioritized
-            )
-            _sessionStatus.update {
-                it.copy(
-                    workerHealth = it.workerHealth.copy(
-                        lastFcmOriginalPriority = originalPriority,
-                        lastFcmDeliveredPriority = deliveredPriority,
-                        lastFcmDeprioritized = deprioritized
-                    )
+        val now = receivedAtEpochMs ?: clock()
+        if (!alreadyPersisted) {
+            pushRegistrationManager.recordWakeUpTimestamp(now)
+            if (originalPriority != null && deliveredPriority != null) {
+                preferencesRepository.recordFcmPriorityMetrics(
+                    originalPriority = originalPriority,
+                    deliveredPriority = deliveredPriority,
+                    deprioritized = deprioritized,
+                    epochMs = now
                 )
+                val updatedSettings = preferencesRepository.getSnapshot()
+                _sessionStatus.update {
+                    it.copy(
+                        workerHealth = it.workerHealth.copy(
+                            lastFcmOriginalPriority = originalPriority,
+                            lastFcmDeliveredPriority = deliveredPriority,
+                            lastFcmDeprioritized = deprioritized,
+                            deprioritizedCount = updatedSettings.deprioritizedCount,
+                            lastDeprioritizedAtEpochMs = updatedSettings.lastDeprioritizedAtEpochMs
+                        )
+                    )
+                }
             }
         }
 
         val settings = preferencesRepository.getSnapshot()
-        val creds = credentialStorage.loadCredentials()
-        if (!settings.gatewayEnabled || creds == null || settings.lastTokenRevoked) {
+        val credResult = credentialStorage.loadCredentialsDetailed()
+        if (!settings.gatewayEnabled || credResult is CredentialLoadResult.Absent || settings.lastTokenRevoked) {
             diagnosticLogStore.logPush(
                 title = "FCM Wake-up Ignored (Gateway Disabled)",
                 summary = "Gateway is disabled, unpaired, or revoked; skipping background sync."
@@ -881,11 +964,27 @@ class GatewayCoordinator(
             return
         }
 
+        if (credResult is CredentialLoadResult.DecryptFailed) {
+            diagnosticLogStore.logPush(
+                title = "Keystore Decrypt Failure on Wake",
+                summary = "Transient Keystore decrypt failure during FCM wake; preserving pending wake and scheduling worker retry.",
+                severity = DiagnosticSeverity.ERROR
+            )
+        }
+
         // 1. Durable persistence BEFORE mutex check or WorkManager enqueue
-        preferencesRepository.markPendingWakeUp(SyncReason.PUSH, now)
-        pendingWakeUpRequested.set(true)
-        _sessionStatus.update {
-            it.copy(workerHealth = it.workerHealth.copy(lastWakePersistedEpochMs = now))
+        if (!alreadyPersisted) {
+            preferencesRepository.markPendingWakeUp(
+                reason = SyncReason.PUSH,
+                epochMs = now,
+                wakeMessageId = wakeMessageId,
+                originalPriority = originalPriority,
+                deliveredPriority = deliveredPriority
+            )
+            pendingWakeUpRequested.set(true)
+            _sessionStatus.update {
+                it.copy(workerHealth = it.workerHealth.copy(lastWakePersistedEpochMs = now))
+            }
         }
         diagnosticLogStore.logPush(
             title = "WAKE_PERSISTED",
@@ -894,15 +993,34 @@ class GatewayCoordinator(
         )
 
         // 2. Schedule resilient unique WorkManager job
-        val enqueueRes = if (syncCycleMutex.isLocked) {
+        val enqueueRes = if (nonBlockingEnqueue) {
+            workScheduler.enqueueImmediateSync(SyncReason.PUSH, replaceExisting = false, nonBlocking = true)
+        } else if (syncCycleMutex.isLocked) {
             diagnosticLogStore.logPush(
                 title = "FCM Wake-up Coalesced (Durable)",
                 summary = "Sync cycle active; persisted durable wake-up and chaining continuation worker."
             )
             workScheduler.enqueueContinuationSync(SyncReason.PUSH)
         } else {
-            workScheduler.enqueueImmediateSync(SyncReason.PUSH, replaceExisting = false)
+            workScheduler.enqueueImmediateSync(SyncReason.PUSH, replaceExisting = false, nonBlocking = false)
         }
+        recordWorkEnqueueOutcome(enqueueRes)
+    }
+
+    /**
+     * Called by [TukriFirebaseMessagingService.onUnregistered] after triggering FID re-registration.
+     * Enqueues an expedited recovery sync if the gateway is enabled so queued jobs are not stranded.
+     */
+    suspend fun onFcmUnregisteredRecovery() {
+        val settings = preferencesRepository.getSnapshot()
+        val credResult = credentialStorage.loadCredentialsDetailed()
+        if (!settings.gatewayEnabled || credResult is CredentialLoadResult.Absent || settings.lastTokenRevoked) {
+            return
+        }
+        val now = clock()
+        preferencesRepository.markPendingWakeUp(SyncReason.RECOVERY, now)
+        pendingWakeUpRequested.set(true)
+        val enqueueRes = workScheduler.enqueueImmediateSync(SyncReason.RECOVERY, replaceExisting = false, nonBlocking = true)
         recordWorkEnqueueOutcome(enqueueRes)
     }
 
@@ -919,8 +1037,8 @@ class GatewayCoordinator(
         }
 
         val settings = preferencesRepository.getSnapshot()
-        val creds = credentialStorage.loadCredentials()
-        if (!settings.gatewayEnabled || creds == null || settings.lastTokenRevoked) {
+        val credResult = credentialStorage.loadCredentialsDetailed()
+        if (!settings.gatewayEnabled || credResult is CredentialLoadResult.Absent || settings.lastTokenRevoked) {
             diagnosticLogStore.logPush(
                 title = "FCM Deleted-Messages Recovery Skipped",
                 summary = "Gateway is disabled, unpaired, or revoked; skipping recovery sync."
@@ -941,7 +1059,7 @@ class GatewayCoordinator(
         val enqueueRes = if (syncCycleMutex.isLocked) {
             workScheduler.enqueueContinuationSync(SyncReason.PUSH)
         } else {
-            workScheduler.enqueueImmediateSync(SyncReason.PUSH, replaceExisting = false)
+            workScheduler.enqueueImmediateSync(SyncReason.PUSH, replaceExisting = false, nonBlocking = true)
         }
         recordWorkEnqueueOutcome(enqueueRes)
     }
@@ -1004,6 +1122,37 @@ class GatewayCoordinator(
                 recordWorkEnqueueOutcome(enqueueRes)
             }
         }
+    }
+
+    /**
+     * Called by [ConnectivitySyncMonitor] when internet connectivity is lost (A9).
+     * Enqueues a network-constrained WorkManager sync so OS wakes the app automatically when
+     * connectivity returns, even if the process was killed while offline.
+     */
+    fun onNetworkLost() {
+        scope.launch {
+            val settings = preferencesRepository.getSnapshot()
+            val credResult = credentialStorage.loadCredentialsDetailed()
+            if (settings.gatewayEnabled && credResult !is CredentialLoadResult.Absent && !settings.lastTokenRevoked) {
+                val enqueueRes = workScheduler.enqueueImmediateSync(
+                    reason = SyncReason.NETWORK,
+                    replaceExisting = false,
+                    nonBlocking = true
+                )
+                recordWorkEnqueueOutcome(enqueueRes)
+            }
+        }
+    }
+
+    private suspend fun scheduleBeginUnconfirmedRetrySync() {
+        val settings = preferencesRepository.getSnapshot()
+        if (!settings.gatewayEnabled || settings.lastTokenRevoked) return
+        val enqueueRes = workScheduler.enqueueImmediateSync(
+            reason = SyncReason.DRAIN,
+            replaceExisting = false,
+            nonBlocking = true
+        )
+        recordWorkEnqueueOutcome(enqueueRes)
     }
 
     suspend fun setPushTargetType(targetType: PushTargetType): PushSyncOutcome {
@@ -1184,8 +1333,9 @@ class GatewayCoordinator(
                         telemetry.mobileNetworkAvailable &&
                         resolvedSim != null
 
+                    val includeExtensions = clock() >= syncExtensionsUnsupportedUntilEpochMs.get()
                     val syncRequest = GatewaySyncRequest(
-                        appVersion = SafetyLimits.APP_VERSION,
+                        appVersion = BuildConfig.VERSION_NAME,
                         batteryLevel = telemetry.batteryLevel.takeIf { it in 0..100 },
                         smsPermission = telemetry.smsPermissionGranted,
                         ready = readyForRealClaim,
@@ -1193,7 +1343,9 @@ class GatewayCoordinator(
                         simSlot = resolvedSim?.sim?.backendSimSlotIndex?.takeIf { it in 0..8 },
                         network = telemetry.networkType,
                         reason = loopReason.wireValue,
-                        claim = readyForRealClaim && freshSettings.gatewayEnabled
+                        claim = readyForRealClaim && freshSettings.gatewayEnabled,
+                        diagnostics = if (includeExtensions) buildSyncDiagnostics(telemetry, freshSettings) else null,
+                        wake = if (includeExtensions && drainIterations == 0) buildSyncWakeEcho(loopReason, freshSettings) else null
                     )
 
                     val reqStartMs = clock()
@@ -1209,7 +1361,11 @@ class GatewayCoordinator(
                         payload = telemetry.deepIdleSnapshot.toSanitizedDiagnosticSummary()
                     )
 
-                    val syncResult = gatewayApi.syncDevice(creds.backendBaseUrl, creds.deviceToken, syncRequest)
+                    val syncResult = executeSyncWithExtensionFallback(
+                        baseUrl = creds.backendBaseUrl,
+                        deviceToken = creds.deviceToken,
+                        request = syncRequest
+                    )
                     val reqEndMs = clock()
 
                     when (syncResult) {
@@ -1309,6 +1465,9 @@ class GatewayCoordinator(
                                     )
                                 )
                             }
+
+                            // B4: Honor backend pushRegistration hint (rate-limited to once per 10 minutes)
+                            handleServerPushRegistrationHint(d.pushRegistration, freshSettings)
 
                             if (d.job != null) {
                                 jobClaimService.processClaimedJob(
@@ -1425,11 +1584,12 @@ class GatewayCoordinator(
             title = "BACKEND_SYNC_STARTED",
             summary = "POST /api/v1/devices/sync reason=${reason.wireValue} claim=false (status-only)."
         )
-        val res = gatewayApi.syncDevice(
+        val includeExtensions = clock() >= syncExtensionsUnsupportedUntilEpochMs.get()
+        val res = executeSyncWithExtensionFallback(
             baseUrl = creds.backendBaseUrl,
             deviceToken = creds.deviceToken,
             request = GatewaySyncRequest(
-                appVersion = SafetyLimits.APP_VERSION,
+                appVersion = BuildConfig.VERSION_NAME,
                 batteryLevel = telemetry.batteryLevel.takeIf { it in 0..100 },
                 smsPermission = telemetry.smsPermissionGranted,
                 ready = false,
@@ -1437,7 +1597,9 @@ class GatewayCoordinator(
                 simSlot = selectedSim?.backendSimSlotIndex?.takeIf { it in 0..8 },
                 network = telemetry.networkType,
                 reason = reason.wireValue,
-                claim = false
+                claim = false,
+                diagnostics = if (includeExtensions) buildSyncDiagnostics(telemetry, settings) else null,
+                wake = null
             )
         )
         val now = clock()
@@ -1487,6 +1649,7 @@ class GatewayCoordinator(
                         )
                     )
                 }
+                handleServerPushRegistrationHint(d.pushRegistration, settings)
             }
             is ApiResult.Failure -> {
                 diagnosticLogStore.logService(
@@ -1510,10 +1673,14 @@ class GatewayCoordinator(
      * Uploads all persisted pending remote events using their exact original `eventId`.
      * Never triggers a telecom SMS resend.
      *
-     * Audited HTTP 409 handling:
-     * - Only known obsolete/duplicate/closed conflict error codes mark the event uploaded/closed.
-     * - Any unexpected HTTP 409 conflict is NOT silently discarded: it records the decoded
-     *   backend error code in Room, timeline, Diagnostics, and `sessionStatus` for operator review.
+     * V2.0.4 event response handling (Part A3 & A9):
+     * - 200 OK: marks event uploaded and redacts sensitive remote message content once terminal.
+     * - 401 Unauthorized: triggers token-revocation handling and halts.
+     * - Retryable failures (network error, 408, 429, 5xx including 503 EVENT_RETRY):
+     *   records failure and keeps pending for WorkManager retry.
+     * - Any other 4xx (400, 403, 404, 409 INVALID_TRANSITION/EVENT_CONFLICT, 422 INVALID_EVIDENCE, etc.):
+     *   closes that single event as permanently rejected (uploaded=true with lastError populated),
+     *   never retries it, and NEVER skips newer events for the same `attemptId`.
      */
     suspend fun flushPendingRemoteEvents(): Int = eventUploadMutex.withLock {
         val creds = credentialStorage.loadCredentials() ?: return 0
@@ -1522,12 +1689,8 @@ class GatewayCoordinator(
 
         var uploadedCount = 0
         var hadRetryableFailure = false
-        val conflictedAttemptIds = mutableSetOf<String>()
 
         for (event in pending) {
-            if (event.attemptId in conflictedAttemptIds) {
-                continue
-            }
             val result = gatewayApi.reportJobEvent(
                 baseUrl = creds.backendBaseUrl,
                 deviceToken = creds.deviceToken,
@@ -1546,6 +1709,7 @@ class GatewayCoordinator(
                 is ApiResult.Success -> {
                     val now = clock()
                     messageRepository.markRemoteEventUploaded(event.eventId)
+                    messageRepository.redactRemoteMessageContentIfTerminal(event.messageId, event.status)
                     preferencesRepository.recordEventUploadSucceeded(now)
                     _sessionStatus.update {
                         it.copy(workerHealth = it.workerHealth.copy(lastEventUploadSucceededEpochMs = now))
@@ -1563,45 +1727,42 @@ class GatewayCoordinator(
                     uploadedCount++
                 }
                 is ApiResult.Failure -> {
-                    if (result.isConflict) {
-                        val decodedCode = result.code.trim().uppercase()
-                        if (decodedCode in KNOWN_OBSOLETE_409_CODES) {
-                            messageRepository.markRemoteEventUploaded(event.eventId)
-                            messageRepository.addTimelineEvent(
-                                messageId = event.messageId,
-                                status = MessageStatus.fromWire(event.status),
-                                title = "Event closed as obsolete (409 $decodedCode)",
-                                detail = "Backend reported obsolete/duplicate event ${event.eventId.take(8)}: ${result.message}"
-                            )
-                            diagnosticLogStore.logService(
-                                title = "Event Upload Obsolete (409 $decodedCode)",
-                                summary = "Stopped retrying obsolete event ${event.eventId.take(8)}: ${result.message}",
-                                severity = DiagnosticSeverity.WARN
-                            )
-                        } else {
-                            // Unexpected 409 conflict: do NOT silently discard! Preserve error diagnosis & stop attempt.
-                            conflictedAttemptIds.add(event.attemptId)
-                            val recordedError = "$UNEXPECTED_CONFLICT_PREFIX$decodedCode): ${result.message}"
-                            messageRepository.recordRemoteEventUploadFailure(event.eventId, recordedError)
-                            messageRepository.addTimelineEvent(
-                                messageId = event.messageId,
-                                status = MessageStatus.fromWire(event.status),
-                                title = "Unexpected event conflict (409 $decodedCode)",
-                                detail = "Retained for diagnosis (not discarded): ${result.message}"
-                            )
-                            diagnosticLogStore.logService(
-                                title = "Event Upload Conflict (409 $decodedCode)",
-                                summary = "Unexpected HTTP 409 for event ${event.eventId.take(8)} (job ${event.jobId.take(8)}): ${result.message}",
-                                severity = DiagnosticSeverity.ERROR
-                            )
+                    val status = result.httpStatus
+                    val isRetryable = result.isNetworkError ||
+                        status == null ||
+                        status == 408 ||
+                        status == 429 ||
+                        status >= 500
+                    when {
+                        result.isTokenRevoked -> {
+                            messageRepository.recordRemoteEventUploadFailure(event.eventId, result.message)
                             handleApiFailure(result)
-                        }
-                    } else {
-                        hadRetryableFailure = true
-                        messageRepository.recordRemoteEventUploadFailure(event.eventId, result.message)
-                        handleApiFailure(result)
-                        if (result.isTokenRevoked || result.isRateLimited || result.isNetworkError) {
                             break
+                        }
+                        isRetryable -> {
+                            hadRetryableFailure = true
+                            messageRepository.recordRemoteEventUploadFailure(event.eventId, result.message)
+                            handleApiFailure(result)
+                            if (result.isRateLimited || result.isNetworkError) {
+                                break
+                            }
+                        }
+                        else -> {
+                            val decodedCode = result.code.trim().uppercase()
+                            val isSevereCode = decodedCode == "EVENT_CONFLICT" || decodedCode == "INVALID_EVIDENCE"
+                            val errorRecord = "HTTP $status $decodedCode: ${result.message}"
+                            messageRepository.markRemoteEventRejected(event.eventId, errorRecord)
+                            messageRepository.addTimelineEvent(
+                                messageId = event.messageId,
+                                status = MessageStatus.fromWire(event.status),
+                                title = "Event rejected by backend (HTTP $status $decodedCode)",
+                                detail = "Closed permanently (no retry): ${result.message}"
+                            )
+                            diagnosticLogStore.logService(
+                                title = "Event Upload Rejected (HTTP $status $decodedCode)",
+                                summary = "Closed event ${event.eventId.take(8)} (job ${event.jobId.take(8)}): ${result.message}",
+                                severity = if (isSevereCode) DiagnosticSeverity.ERROR else DiagnosticSeverity.WARN
+                            )
                         }
                     }
                 }
@@ -1740,6 +1901,106 @@ class GatewayCoordinator(
         )
     )
 
+    private fun buildSyncDiagnostics(
+        telemetry: DeviceTelemetry,
+        settings: AppSettings
+    ): SyncDiagnosticsDto {
+        val env = telemetry.deepIdleSnapshot
+        return SyncDiagnosticsDto(
+            androidSdk = Build.VERSION.SDK_INT,
+            doze = env.isDeviceIdleMode,
+            powerSave = env.isPowerSaveMode,
+            batteryOptExempt = env.isIgnoringBatteryOptimizations,
+            backgroundRestricted = env.isBackgroundRestricted,
+            dataSaver = env.isDataSaverRestricting,
+            standbyBucket = env.appStandbyBucket,
+            charging = env.chargingWireValue,
+            notificationsEnabled = env.notificationsEnabled,
+            urgentAlertsEnabled = settings.urgentWakeNotificationsEnabled,
+            urgentChannelImportance = env.urgentChannelImportance,
+            playServicesVersion = env.playServicesVersionCode,
+            deprioritizedCount = settings.deprioritizedCount,
+            lastDeprioritizedAt = settings.lastDeprioritizedAtEpochMs,
+            lastWakeReceivedAt = settings.lastWakeUpEpochMs,
+            lastWakeOriginalPriority = settings.lastFcmOriginalPriority,
+            lastWakeDeliveredPriority = settings.lastFcmDeliveredPriority,
+            lastExitReason = env.lastExitReason,
+            networkValidated = env.networkValidated
+        )
+    }
+
+    private fun buildSyncWakeEcho(
+        loopReason: SyncReason,
+        settings: AppSettings
+    ): SyncWakeEchoDto? {
+        if (loopReason != SyncReason.PUSH) return null
+        val msgId = settings.pendingWakeMessageId ?: return null
+        val receivedAt = settings.pendingWakeReceivedAtEpochMs ?: return null
+        if (msgId.length !in 1..200 || !msgId.all { it.code in 0x21..0x7E }) return null
+        return SyncWakeEchoDto(
+            messageId = msgId,
+            receivedAt = receivedAt,
+            originalPriority = settings.pendingWakeOriginalPriority
+                ?: settings.lastFcmOriginalPriority
+                ?: "UNKNOWN",
+            deliveredPriority = settings.pendingWakeDeliveredPriority
+                ?: settings.lastFcmDeliveredPriority
+                ?: "UNKNOWN"
+        )
+    }
+
+    private suspend fun executeSyncWithExtensionFallback(
+        baseUrl: String,
+        deviceToken: String,
+        request: GatewaySyncRequest
+    ): ApiResult<com.example.data.network.GatewaySyncResponseData> {
+        val hasExtensions = request.diagnostics != null || request.wake != null
+        val initial = gatewayApi.syncDevice(baseUrl, deviceToken, request)
+        if (hasExtensions &&
+            initial is ApiResult.Failure &&
+            initial.httpStatus == 422 &&
+            initial.code.equals("INVALID_INPUT", ignoreCase = true)
+        ) {
+            syncExtensionsUnsupportedUntilEpochMs.set(clock() + SYNC_EXTENSIONS_UNSUPPORTED_TTL_MS)
+            diagnosticLogStore.logService(
+                title = "Sync Extensions Unsupported (422 Fallback)",
+                summary = "Backend returned 422 INVALID_INPUT on extended sync payload; retrying plain V2.0.3 sync and suppressing optional extensions for 6h.",
+                severity = DiagnosticSeverity.WARN
+            )
+            return gatewayApi.syncDevice(
+                baseUrl = baseUrl,
+                deviceToken = deviceToken,
+                request = request.copy(diagnostics = null, wake = null)
+            )
+        }
+        return initial
+    }
+
+    private suspend fun handleServerPushRegistrationHint(
+        pushRegistration: String?,
+        settings: AppSettings
+    ) {
+        val normalized = pushRegistration?.trim()?.lowercase() ?: return
+        if (normalized != "invalid" && normalized != "missing") return
+        val appBelievesRegistered = pushRegistrationManager.health.value.backendRegistered ||
+            settings.lastPushRegisteredEpochMs != null
+        if (!appBelievesRegistered) return
+
+        val now = clock()
+        val lastForced = lastForcedPushReRegEpochMs.get()
+        if (lastForced > 0L && now - lastForced < FORCED_PUSH_REREG_MIN_INTERVAL_MS) {
+            return
+        }
+        if (!lastForcedPushReRegEpochMs.compareAndSet(lastForced, now)) return
+
+        diagnosticLogStore.logPush(
+            title = "Backend Push Registration Hint ($normalized)",
+            summary = "Backend reported pushRegistration=$normalized while app believed registered; forcing push re-registration.",
+            severity = DiagnosticSeverity.WARN
+        )
+        pushRegistrationManager.syncRegistrationIfNeeded(force = true, forceRefreshFcm = true)
+    }
+
     private fun parseIsoEpochMs(iso: String?): Long? {
         if (iso.isNullOrBlank()) return null
         return try {
@@ -1750,19 +2011,8 @@ class GatewayCoordinator(
     }
 
     companion object {
-        const val UNEXPECTED_CONFLICT_PREFIX = "HTTP 409 ("
         private const val FOREGROUND_REFRESH_COOLDOWN_MS = 60_000L
-
-        val KNOWN_OBSOLETE_409_CODES = setOf(
-            "DUPLICATE_EVENT",
-            "EVENT_ALREADY_RECORDED",
-            "OBSOLETE_EVENT",
-            "JOB_ALREADY_FINALIZED",
-            "JOB_ALREADY_CLOSED",
-            "ATTEMPT_CLOSED",
-            "ATTEMPT_EXPIRED",
-            "JOB_EXPIRED",
-            "STALE_ATTEMPT"
-        )
+        internal const val SYNC_EXTENSIONS_UNSUPPORTED_TTL_MS = 6L * 60L * 60L * 1000L
+        internal const val FORCED_PUSH_REREG_MIN_INTERVAL_MS = 10L * 60L * 1000L
     }
 }

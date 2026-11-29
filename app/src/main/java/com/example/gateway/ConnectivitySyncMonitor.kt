@@ -19,6 +19,7 @@ class ConnectivitySyncMonitor(
     context: Context,
     private val diagnosticLogStore: DiagnosticLogStore,
     private val onNetworkRestored: () -> Unit,
+    private val onNetworkLost: () -> Unit = {},
     private val onConnectivityChanged: (Boolean) -> Unit = {},
     private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
@@ -63,9 +64,10 @@ class ConnectivitySyncMonitor(
                 onConnectivityChanged(false)
                 diagnosticLogStore.logService(
                     title = "Network Connectivity Lost",
-                    summary = "Device lost validated internet connectivity. Background sync and event uploads will resume when connectivity returns.",
+                    summary = "Device lost validated internet connectivity. Enqueueing network-constrained recovery sync so work runs automatically once network returns.",
                     severity = DiagnosticSeverity.WARN
                 )
+                onNetworkLost()
             }
         }
     }

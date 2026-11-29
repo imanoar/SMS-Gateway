@@ -3,6 +3,7 @@ package com.example.telephony
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.telephony.SmsManager
 import com.example.diagnostics.DiagnosticLogStore
@@ -170,9 +171,12 @@ class AndroidSmsDispatcher(
         messageId: String,
         partIndex: Int
     ): PendingIntent {
-        // Explicit Intent targeting our non-exported BroadcastReceiver so FLAG_MUTABLE is safe on Android 12+
+        val kind = if (action == SmsCallbackReceiver.ACTION_SMS_SENT) "sent" else "delivered"
+        // Explicit Intent with unique data URI targeting our non-exported BroadcastReceiver so
+        // PendingIntents never collide across concurrent messages or segments (and never FLAG_ONE_SHOT).
         val intent = Intent(context, SmsCallbackReceiver::class.java).apply {
             this.action = action
+            data = Uri.parse("tukri-sms://$messageId/$partIndex/$kind")
             putExtra(SmsCallbackReceiver.EXTRA_MESSAGE_ID, messageId)
             putExtra(SmsCallbackReceiver.EXTRA_PART_INDEX, partIndex)
         }

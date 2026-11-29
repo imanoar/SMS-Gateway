@@ -345,6 +345,9 @@ class GatewayV202BackgroundAndStatusTest {
         headlessCoordinator.ensureStartupRestored()
 
         // Wire Application container (no Activity, no ViewModel instantiated!)
+        app.container.preferencesRepository = preferencesRepository
+        app.container.credentialStorage = credentialStorage
+        app.container.telemetryProvider = telemetryProvider
         app.container.diagnosticLogStore = diagnostics
         app.container.workScheduler = realWorkScheduler
         app.container.gatewayCoordinator = headlessCoordinator

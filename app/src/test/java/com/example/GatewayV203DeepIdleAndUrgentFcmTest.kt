@@ -166,6 +166,7 @@ class GatewayV203DeepIdleAndUrgentFcmTest {
         app.container.credentialStorage = credentialStorage
         app.container.telemetryProvider = telemetryProvider
         app.container.diagnosticLogStore = diagnostics
+        app.container.pushRegistrationManager = pushManager
         app.container.workScheduler = fakeScheduler
         app.container.gatewayCoordinator = coordinator
     }
@@ -194,8 +195,8 @@ class GatewayV203DeepIdleAndUrgentFcmTest {
 
     @Test
     fun deepIdleDiagnosticSnapshot_capturesAllObservableFieldsAndPersistsSanitized() = runTest {
-        assertEquals("2.0.3", SafetyLimits.APP_VERSION)
-        assertEquals(7, SafetyLimits.APP_VERSION_CODE)
+        assertEquals("2.0.4", BuildConfig.VERSION_NAME)
+        assertEquals(8, BuildConfig.VERSION_CODE)
 
         val snap = coordinator.captureDeepIdleDiagnosticSnapshot()
         assertTrue(snap.isDeviceIdleMode)
@@ -393,7 +394,7 @@ class GatewayV203DeepIdleAndUrgentFcmTest {
         )
         assertEquals(UrgentNotificationPostResult.Posted, first)
 
-        // 5 seconds later -> coalesced within 30s cooldown
+        // 5 seconds later -> still calls notify() silently within 30s cooldown (A8)
         testClock += 5_000L
         val second = GatewayNotificationHelper.postUrgentWakeNotificationIfEligible(
             context = app,
@@ -401,7 +402,8 @@ class GatewayV203DeepIdleAndUrgentFcmTest {
             diagnosticLogStore = diagnostics,
             clock = { testClock }
         )
-        assertEquals(UrgentNotificationPostResult.CoalescedByCooldown, second)
+        assertEquals(UrgentNotificationPostResult.PostedSilent, second)
+        assertTrue("notify() must still be invoked during cooldown", shadowOf(nm).allNotifications.isNotEmpty())
 
         // 35 seconds later -> eligible again
         testClock += 35_000L

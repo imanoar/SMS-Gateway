@@ -63,6 +63,37 @@ data class PushRegistrationResponseData(
 
 // B. POST /api/v1/devices/sync (Combined Gateway Sync & Claim)
 @Serializable
+data class SyncDiagnosticsDto(
+    val androidSdk: Int,
+    val doze: Boolean,
+    val powerSave: Boolean,
+    val batteryOptExempt: Boolean,
+    val backgroundRestricted: Boolean,
+    val dataSaver: Boolean,
+    val standbyBucket: Int?,
+    val charging: String?,
+    val notificationsEnabled: Boolean,
+    val urgentAlertsEnabled: Boolean,
+    val urgentChannelImportance: Int?,
+    val playServicesVersion: Long?,
+    val deprioritizedCount: Int,
+    val lastDeprioritizedAt: Long?,
+    val lastWakeReceivedAt: Long?,
+    val lastWakeOriginalPriority: String?,
+    val lastWakeDeliveredPriority: String?,
+    val lastExitReason: String?,
+    val networkValidated: Boolean
+)
+
+@Serializable
+data class SyncWakeEchoDto(
+    val messageId: String,
+    val receivedAt: Long,
+    val originalPriority: String,
+    val deliveredPriority: String
+)
+
+@Serializable
 data class GatewaySyncRequest(
     val appVersion: String,
     val batteryLevel: Int?,
@@ -72,7 +103,9 @@ data class GatewaySyncRequest(
     val simSlot: Int?,
     val network: String,
     val reason: String, // push | recovery | network | operator | drain
-    val claim: Boolean
+    val claim: Boolean,
+    val diagnostics: SyncDiagnosticsDto? = null,
+    val wake: SyncWakeEchoDto? = null
 )
 
 @Serializable
@@ -93,7 +126,8 @@ data class GatewaySyncResponseData(
     val realSmsEnabled: Boolean = false,
     val recoveryIntervalSeconds: Int = 900,
     val moreEligible: Boolean = false,
-    val job: RemoteJobDto? = null
+    val job: RemoteJobDto? = null,
+    val pushRegistration: String? = null // "registered" | "invalid" | "missing"
 )
 
 // C. POST /api/v1/devices/jobs/{jobId}/begin
@@ -110,6 +144,20 @@ data class BeginJobResponseData(
     val attemptId: String,
     val status: String,
     val authorizedUntil: String
+)
+
+// C2. POST /api/v1/devices/jobs/{jobId}/release (V2.0.4 optional extension; before begin / on unconfirmed begin)
+@Serializable
+data class ReleaseJobRequest(
+    val attemptId: String,
+    val errorCode: String
+)
+
+@Serializable
+data class ReleaseJobResponseData(
+    val jobId: String,
+    val attemptId: String,
+    val status: String
 )
 
 // D. POST /api/v1/devices/jobs/{jobId}/events

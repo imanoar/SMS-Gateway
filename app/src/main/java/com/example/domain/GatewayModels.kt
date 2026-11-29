@@ -35,10 +35,11 @@ enum class MessageStatus(val wireValue: String) {
     FAILED("failed"),
     UNKNOWN("unknown"),
     EXPIRED("expired"),
-    CANCELLED("cancelled");
+    CANCELLED("cancelled"),
+    RELEASED("released");
 
     val isTerminal: Boolean
-        get() = this in setOf(DELIVERED, SIMULATED, FAILED, UNKNOWN, EXPIRED, CANCELLED)
+        get() = this in setOf(DELIVERED, SIMULATED, FAILED, UNKNOWN, EXPIRED, CANCELLED, RELEASED)
 
     val isReportableRemoteEvent: Boolean
         get() = this in setOf(SENT, DELIVERED, FAILED, UNKNOWN)
@@ -172,6 +173,8 @@ data class BackgroundWorkerHealth(
     val lastFcmOriginalPriority: String? = null,
     val lastFcmDeliveredPriority: String? = null,
     val lastFcmDeprioritized: Boolean = false,
+    val deprioritizedCount: Int = 0,
+    val lastDeprioritizedAtEpochMs: Long? = null,
     val lastWorkExpeditedRequested: Boolean? = null,
     val lastDeletedMessagesEpochMs: Long? = null
 )
@@ -208,7 +211,13 @@ enum class GatewayErrorCode(val wireCode: String, val defaultMessage: String) {
     UNKNOWN_SUBMISSION_OUTCOME("UNKNOWN_SUBMISSION_OUTCOME", "SMS submission outcome could not be verified after interruption. Automatic resend blocked."),
     STALE_SESSION("STALE_SESSION", "Gateway was disabled or changed before job execution."),
     PUSH_UNCONFIGURED("PUSH_UNCONFIGURED", "Firebase Cloud Messaging configuration (google-services.json) is missing."),
-    PUSH_REGISTRATION_FAILED("PUSH_REGISTRATION_FAILED", "Unable to register FCM push target with backend.")
+    PUSH_REGISTRATION_FAILED("PUSH_REGISTRATION_FAILED", "Unable to register FCM push target with backend."),
+    BEGIN_UNCONFIRMED("BEGIN_UNCONFIRMED", "Could not confirm begin authorization with backend before dispatch."),
+    CLOCK_UNTRUSTED("CLOCK_UNTRUSTED", "Server time could not be parsed; job deadline cannot be trusted."),
+    SEGMENT_COUNT_INVALID("SEGMENT_COUNT_INVALID", "Message segment count is invalid or exceeds safety limit."),
+    AIRPLANE_MODE("AIRPLANE_MODE", "Airplane Mode is active on the device."),
+    NO_SERVICE("NO_SERVICE", "No cellular mobile network service available."),
+    SMS_PERMISSION_MISSING("SMS_PERMISSION_MISSING", "SEND_SMS permission is missing.")
 }
 
 enum class LocalRecipientPolicy(val label: String, val shortLabel: String) {
@@ -280,6 +289,7 @@ data class DeepIdleEnvironmentSnapshot(
     val appStandbyBucketLabel: String = "UNKNOWN",
     val isCharging: Boolean = false,
     val chargingSourceLabel: String = "Unplugged",
+    val chargingWireValue: String? = null,
     val internetConnected: Boolean = false,
     val networkValidated: Boolean = false,
     val networkType: String = "none",
@@ -288,7 +298,8 @@ data class DeepIdleEnvironmentSnapshot(
     val playServicesSupportsFid: Boolean = true,
     val notificationsEnabled: Boolean = false,
     val urgentChannelEnabled: Boolean = false,
-    val urgentChannelImportance: Int? = null
+    val urgentChannelImportance: Int? = null,
+    val lastExitReason: String? = null
 ) {
     /**
      * Produces a concise, strictly sanitized key=value operational line for local
@@ -301,7 +312,8 @@ data class DeepIdleEnvironmentSnapshot(
             "charging=$isCharging($chargingSourceLabel) " +
             "net=$networkType(conn=$internetConnected,validated=$networkValidated) " +
             "playFid=$playServicesSupportsFid(${playServicesVersionCode ?: -1}) " +
-            "notif=$notificationsEnabled(urgentCh=$urgentChannelEnabled,imp=${urgentChannelImportance ?: -1})"
+            "notif=$notificationsEnabled(urgentCh=$urgentChannelEnabled,imp=${urgentChannelImportance ?: -1}) " +
+            "lastExit=${lastExitReason ?: "NONE"}"
 }
 
 data class DeviceTelemetry(
@@ -373,6 +385,5 @@ object SafetyLimits {
     const val EXPECTED_ANDROID_PACKAGE = "bd.tukri.smsgateway.prototype"
     const val SUPPORTED_FCM_WAKEUP_TYPE = "sms_jobs_available"
     const val SUPPORTED_FCM_WAKEUP_VERSION = "2"
-    const val APP_VERSION = "2.0.3"
-    const val APP_VERSION_CODE = 7
+    const val REMOTE_HISTORY_RETENTION_DAYS = 7
 }

@@ -95,6 +95,20 @@ interface MessageDao {
 
     @Query(
         """
+        SELECT * FROM messages
+        WHERE dispatchIntentCommitted = 1
+          AND status = 'submitting'
+          AND updatedAtEpochMs < :processStartWallMs
+          AND updatedAtEpochMs <= :cutoffEpochMs
+        """
+    )
+    suspend fun getInFlightCommittedMessagesBefore(
+        processStartWallMs: Long,
+        cutoffEpochMs: Long
+    ): List<MessageRecordEntity>
+
+    @Query(
+        """
         SELECT
             COALESCE(SUM(CASE WHEN status IN ('sent', 'delivered') THEN 1 ELSE 0 END), 0) AS sentToday,
             COALESCE(SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END), 0) AS deliveredToday,
@@ -164,6 +178,25 @@ interface MessageDao {
     @Query("DELETE FROM messages WHERE source = 'local' AND createdAtEpochMs < :cutoffEpochMs")
     suspend fun pruneLocalMessagesOlderThan(cutoffEpochMs: Long): Int
 
+    @Query("DELETE FROM messages WHERE source = 'remote' AND createdAtEpochMs < :cutoffEpochMs")
+    suspend fun pruneRemoteMessagesOlderThan(cutoffEpochMs: Long): Int
+
+    @Query(
+        """
+        UPDATE messages
+        SET recipientE164 = '',
+            messageBody = :clearedBody,
+            updatedAtEpochMs = :updatedAtEpochMs
+        WHERE id = :messageId
+          AND source = 'remote'
+        """
+    )
+    suspend fun clearRemoteMessageContent(
+        messageId: String,
+        clearedBody: String,
+        updatedAtEpochMs: Long
+    )
+
     @Query("DELETE FROM messages WHERE source = 'local'")
     suspend fun clearLocalMessages(): Int
 }
@@ -230,4 +263,16 @@ interface PendingRemoteEventDao {
         """
     )
     suspend fun recordUploadFailure(eventId: String, attemptEpochMs: Long, errorMessage: String)
+
+    @Query(
+        """
+        UPDATE pending_remote_events
+        SET uploaded = 1,
+            retryCount = retryCount + 1,
+            lastAttemptAtEpochMs = :attemptEpochMs,
+            lastError = :errorMessage
+        WHERE eventId = :eventId
+        """
+    )
+    suspend fun markRejected(eventId: String, attemptEpochMs: Long, errorMessage: String)
 }

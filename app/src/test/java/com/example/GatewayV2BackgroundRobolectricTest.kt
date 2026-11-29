@@ -194,7 +194,7 @@ class GatewayV2BackgroundRobolectricTest {
         assertEquals("fcm", fakeApi.pushRegistrations.first().provider)
         assertEquals("fid", fakeApi.pushRegistrations.first().targetType)
         assertEquals(secretFid1, fakeApi.pushRegistrations.first().target)
-        assertEquals(SafetyLimits.APP_VERSION, fakeApi.pushRegistrations.first().appVersion)
+        assertEquals(BuildConfig.VERSION_NAME, fakeApi.pushRegistrations.first().appVersion)
         assertTrue(pushManager.health.value.backendRegistered)
         assertEquals(PushRegistrationState.REGISTERED, pushManager.health.value.state)
         assertTrue(diagnostics.logs.value.any { it.title == "BACKEND_PUSH_REGISTRATION_SUCCEEDED" })
@@ -370,8 +370,9 @@ class GatewayV2BackgroundRobolectricTest {
 
         assertEquals(0, smsDispatcher.realDispatchCalls.size)
         val stored = messageRepository.getByJobId(simJob.jobId)!!
-        assertEquals(MessageStatus.FAILED.wireValue, stored.status)
+        assertEquals(MessageStatus.RELEASED.wireValue, stored.status)
         assertEquals(GatewayErrorCode.UNSUPPORTED_JOB_MODE.wireCode, stored.errorCode)
+        assertTrue(fakeApi.releaseRequests.any { it.first == simJob.jobId })
     }
 
     // 6. Duplicate native callbacks are idempotent & bounded SUBMITTING callback timeout -> UNKNOWN
@@ -431,29 +432,30 @@ class GatewayV2BackgroundRobolectricTest {
         assertEquals(1, fakeApi.beginRequests.last().second.simSlot)
     }
 
-    // 8. Audited HTTP 409 handling (known obsolete closes vs unexpected conflict preserved for diagnosis) & HTTP 429 backoff
+    // 8. V2.0.4 HTTP 4xx event rejection closes permanently without blocking retries, 503 retries, and HTTP 429 enforces Retry-After
     @Test
-    fun `HTTP 409 closes known obsolete events, preserves unexpected 409 conflicts for diagnosis, and HTTP 429 enforces Retry-After`() = runTest {
+    fun `HTTP 409 closes non-retryable events cleanly without blocking newer events, and HTTP 429 enforces Retry-After`() = runTest {
         pairAndSelectSim()
         assertTrue(coordinator.enableGateway().isSuccess)
 
-        // Known obsolete 409 (DUPLICATE_EVENT) -> cleanly closed
-        messageRepository.enqueueRemoteEvent("j-409-dup", "j-409-dup", "a-409-dup", MessageStatus.SENT, 1, 0, 0, null)
+        // Real backend 409 (INVALID_TRANSITION) -> closed permanently as rejected
+        messageRepository.enqueueRemoteEvent("j-409-inv", "j-409-inv", "a-409-inv", MessageStatus.SENT, 1, 0, 0, null)
         fakeApi.simulateEventConflict409 = true
-        fakeApi.simulateEventConflictCode = "DUPLICATE_EVENT"
+        fakeApi.simulateEventConflictCode = "INVALID_TRANSITION"
         coordinator.flushPendingRemoteEvents()
-        assertTrue("Known obsolete 409 DUPLICATE_EVENT should be marked uploaded", messageRepository.getPendingRemoteEvents().isEmpty())
+        assertTrue("409 INVALID_TRANSITION must close event permanently", messageRepository.getPendingRemoteEvents().isEmpty())
 
-        // Unexpected 409 (OWNERSHIP_CONFLICT) -> NOT silently discarded! Retained with decoded code & surfaced in sessionStatus
-        messageRepository.enqueueRemoteEvent("j-409-own", "j-409-own", "a-409-own", MessageStatus.SENT, 1, 0, 0, null)
-        fakeApi.simulateEventConflictCode = "OWNERSHIP_CONFLICT"
+        // 409 EVENT_CONFLICT -> closed permanently with error recorded (not stuck pending forever)
+        messageRepository.enqueueRemoteEvent("j-409-conf", "j-409-conf", "a-409-conf", MessageStatus.SENT, 1, 0, 0, null)
+        fakeApi.simulateEventConflictCode = "EVENT_CONFLICT"
         coordinator.flushPendingRemoteEvents()
         fakeApi.simulateEventConflict409 = false
 
-        val retained = messageRepository.getPendingRemoteEvents()
-        assertEquals("Unexpected 409 conflict must NOT be silently discarded", 1, retained.size)
-        assertTrue(retained.first().lastError?.startsWith("HTTP 409 (OWNERSHIP_CONFLICT)") == true)
-        assertEquals("OWNERSHIP_CONFLICT", coordinator.sessionStatus.value.lastErrorCode)
+        assertTrue("409 EVENT_CONFLICT must not remain pending", messageRepository.getPendingRemoteEvents().isEmpty())
+        assertTrue(
+            "409 EVENT_CONFLICT must log ERROR diagnostic",
+            diagnostics.logs.value.any { it.title.contains("409 EVENT_CONFLICT") && it.severity == com.example.diagnostics.DiagnosticSeverity.ERROR }
+        )
 
         // HTTP 429 Retry-After = 30s
         fakeApi.simulateRateLimitRetryAfterSec = 30L

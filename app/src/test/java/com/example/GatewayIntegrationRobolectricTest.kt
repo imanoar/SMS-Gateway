@@ -22,6 +22,7 @@ import com.example.domain.MessageSource
 import com.example.domain.MessageStatus
 import com.example.domain.MobileDataState
 import com.example.domain.PushTargetType
+import com.example.domain.SafetyLimits
 import com.example.domain.SignalStrengthInfo
 import com.example.domain.SimSlotInfo
 import com.example.domain.SmsEncoding
@@ -372,7 +373,23 @@ class GatewayIntegrationRobolectricTest {
         coordinator.runSyncCycle(SyncReason.PUSH)
         assertEquals(1, smsDispatcher.realDispatchCalls.size)
 
-        coordinator.runCrashAndTimeoutRecovery()
+        // Simulate process restart occurring after the dispatch was committed and >90s elapsed
+        val restartedAtMs = currentTimeMs + 5_000L
+        currentTimeMs += SafetyLimits.SUBMISSION_CALLBACK_TIMEOUT_MS + 10_000L
+        val restartedCoordinator = GatewayCoordinator(
+            messageRepository = messageRepository,
+            preferencesRepository = preferencesRepository,
+            credentialStorage = credentialStorage,
+            telemetryProvider = telemetryProvider,
+            gatewayApi = fakeApi,
+            smsDispatcher = smsDispatcher,
+            pushRegistrationManager = pushManager,
+            workScheduler = fakeScheduler,
+            diagnosticLogStore = diagnostics,
+            clock = { currentTimeMs },
+            processStartWallTimeProvider = { restartedAtMs }
+        )
+        restartedCoordinator.runCrashAndTimeoutRecovery()
 
         val recovered = messageRepository.getById(job.jobId)!!
         assertEquals(MessageStatus.UNKNOWN.wireValue, recovered.status)
@@ -412,7 +429,10 @@ class GatewayIntegrationRobolectricTest {
 
         val expiredJob = fakeApi.enqueueJob("+8801711000001", "Already expired", expiresInSeconds = -10)
         coordinator.runSyncCycle(SyncReason.PUSH)
-        assertEquals(MessageStatus.EXPIRED.wireValue, messageRepository.getByJobId(expiredJob.jobId)?.status)
+        val expiredRec = messageRepository.getByJobId(expiredJob.jobId)
+        assertEquals(MessageStatus.RELEASED.wireValue, expiredRec?.status)
+        assertEquals(GatewayErrorCode.EXPIRED_JOB.wireCode, expiredRec?.errorCode)
+        assertTrue(fakeApi.releaseRequests.any { it.first == expiredJob.jobId })
         assertEquals(0, smsDispatcher.realDispatchCalls.size)
 
         fakeApi.tokenRevoked = true
@@ -463,8 +483,20 @@ class GatewayIntegrationRobolectricTest {
 class TestCredentialStorage : CredentialStorage {
     private val _flow = MutableStateFlow<PairedCredentials?>(null)
     private var fcmFid: String? = null
+    var simulateDecryptFailure: Boolean = false
     override val credentialsFlow: StateFlow<PairedCredentials?> = _flow
-    override fun loadCredentials(): PairedCredentials? = _flow.value
+    override fun loadCredentials(): PairedCredentials? = if (simulateDecryptFailure) null else _flow.value
+    override fun loadCredentialsDetailed(): com.example.security.CredentialLoadResult {
+        if (simulateDecryptFailure) {
+            return com.example.security.CredentialLoadResult.DecryptFailed("Simulated Keystore decrypt failure")
+        }
+        val creds = _flow.value
+        return if (creds != null) {
+            com.example.security.CredentialLoadResult.Loaded(creds)
+        } else {
+            com.example.security.CredentialLoadResult.Absent
+        }
+    }
     override fun saveCredentials(credentials: PairedCredentials) { _flow.value = credentials }
     override fun clearCredentials() { _flow.value = null }
     override fun loadFcmRegisteredFid(): String? = fcmFid
@@ -551,7 +583,11 @@ class TestWorkScheduler : BackgroundWorkScheduler {
     var failNextEnqueue: Boolean = false
     var statusSnapshot: com.example.gateway.WorkManagerStatusSnapshot = com.example.gateway.WorkManagerStatusSnapshot()
 
-    override fun enqueueImmediateSync(reason: SyncReason, replaceExisting: Boolean): com.example.gateway.WorkEnqueueResult {
+    override fun enqueueImmediateSync(
+        reason: SyncReason,
+        replaceExisting: Boolean,
+        nonBlocking: Boolean
+    ): com.example.gateway.WorkEnqueueResult {
         immediateReasons.add(reason)
         if (failNextEnqueue) {
             failNextEnqueue = false

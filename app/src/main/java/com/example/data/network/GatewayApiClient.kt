@@ -36,6 +36,7 @@ interface GatewayApi {
     suspend fun registerPushTarget(baseUrl: String, deviceToken: String, request: PushRegistrationRequest): ApiResult<PushRegistrationResponseData>
     suspend fun syncDevice(baseUrl: String, deviceToken: String, request: GatewaySyncRequest): ApiResult<GatewaySyncResponseData>
     suspend fun beginJob(baseUrl: String, deviceToken: String, jobId: String, request: BeginJobRequest): ApiResult<BeginJobResponseData>
+    suspend fun releaseJob(baseUrl: String, deviceToken: String, jobId: String, request: ReleaseJobRequest): ApiResult<ReleaseJobResponseData>
     suspend fun reportJobEvent(baseUrl: String, deviceToken: String, jobId: String, request: JobEventRequest): ApiResult<JobEventResponseData>
 }
 
@@ -125,7 +126,6 @@ class HttpGatewayApiClient(
                 .get()
                 .header("Accept", "application/json")
                 .build(),
-            requestBodyForLog = null,
             dataSerializer = HealthData.serializer()
         )
         return when (result) {
@@ -162,7 +162,6 @@ class HttpGatewayApiClient(
                 .post(payload.toRequestBody(JSON_MEDIA_TYPE))
                 .header("Accept", "application/json")
                 .build(),
-            requestBodyForLog = payload,
             dataSerializer = PairDeviceResponseData.serializer()
         )
     }
@@ -186,7 +185,6 @@ class HttpGatewayApiClient(
                 .header("Accept", "application/json")
                 .header("Authorization", "Bearer $deviceToken")
                 .build(),
-            requestBodyForLog = payload,
             dataSerializer = PushRegistrationResponseData.serializer()
         )
     }
@@ -202,7 +200,7 @@ class HttpGatewayApiClient(
                 message = it.message ?: GatewayErrorCode.INVALID_BACKEND_URL.defaultMessage
             )
         }
-        val payload = json.encodeToString(request)
+        val payload = encodeSyncRequestStrict(json, request)
         return executeRequest(
             request = Request.Builder()
                 .url("$validUrl/api/v1/devices/sync")
@@ -210,7 +208,6 @@ class HttpGatewayApiClient(
                 .header("Accept", "application/json")
                 .header("Authorization", "Bearer $deviceToken")
                 .build(),
-            requestBodyForLog = payload,
             dataSerializer = GatewaySyncResponseData.serializer()
         )
     }
@@ -228,6 +225,9 @@ class HttpGatewayApiClient(
             )
         }
         val payload = json.encodeToString(request)
+        val beginClient = client.newBuilder()
+            .callTimeout(BEGIN_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
         return executeRequest(
             request = Request.Builder()
                 .url("$validUrl/api/v1/devices/jobs/$jobId/begin")
@@ -235,8 +235,32 @@ class HttpGatewayApiClient(
                 .header("Accept", "application/json")
                 .header("Authorization", "Bearer $deviceToken")
                 .build(),
-            requestBodyForLog = payload,
-            dataSerializer = BeginJobResponseData.serializer()
+            dataSerializer = BeginJobResponseData.serializer(),
+            httpClient = beginClient
+        )
+    }
+
+    override suspend fun releaseJob(
+        baseUrl: String,
+        deviceToken: String,
+        jobId: String,
+        request: ReleaseJobRequest
+    ): ApiResult<ReleaseJobResponseData> {
+        val validUrl = BackendUrlValidator.validateHttpsBaseUrl(baseUrl).getOrElse {
+            return ApiResult.Failure(
+                code = GatewayErrorCode.INVALID_BACKEND_URL.wireCode,
+                message = it.message ?: GatewayErrorCode.INVALID_BACKEND_URL.defaultMessage
+            )
+        }
+        val payload = json.encodeToString(request)
+        return executeRequest(
+            request = Request.Builder()
+                .url("$validUrl/api/v1/devices/jobs/$jobId/release")
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .header("Accept", "application/json")
+                .header("Authorization", "Bearer $deviceToken")
+                .build(),
+            dataSerializer = ReleaseJobResponseData.serializer()
         )
     }
 
@@ -260,65 +284,84 @@ class HttpGatewayApiClient(
                 .header("Accept", "application/json")
                 .header("Authorization", "Bearer $deviceToken")
                 .build(),
-            requestBodyForLog = payload,
             dataSerializer = JobEventResponseData.serializer()
         )
     }
 
     private suspend fun <T> executeRequest(
         request: Request,
-        requestBodyForLog: String?,
-        dataSerializer: KSerializer<T>
+        dataSerializer: KSerializer<T>,
+        httpClient: OkHttpClient = client
     ): ApiResult<T> = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
         val path = request.url.encodedPath
         try {
-            client.newCall(request).execute().use { response ->
+            httpClient.newCall(request).execute().use { response ->
                 val rawBody = response.body?.string().orEmpty()
                 val httpCode = response.code
                 val retryAfterSec = response.header("Retry-After")?.trim()?.toLongOrNull()
                 val elapsed = System.currentTimeMillis() - startMs
 
-                diagnosticLogStore?.logHttp(
-                    method = request.method,
-                    path = path,
-                    httpStatus = httpCode,
-                    durationMs = elapsed,
-                    requestPayload = requestBodyForLog,
-                    responsePayload = rawBody.ifBlank { "<empty>" }
-                )
-
                 if (rawBody.isBlank()) {
-                    return@withContext mapHttpFailure(httpCode, null, retryAfterSec)
+                    val failure = mapHttpFailure(httpCode, null, retryAfterSec)
+                    diagnosticLogStore?.logHttpMetadata(
+                        method = request.method,
+                        path = path,
+                        httpStatus = httpCode,
+                        errorCode = failure.code,
+                        durationMs = elapsed
+                    )
+                    return@withContext failure
                 }
 
                 val envelopeSerializer = ApiEnvelope.serializer(dataSerializer)
                 val envelope = try {
                     json.decodeFromString(envelopeSerializer, rawBody)
                 } catch (_: Exception) {
-                    return@withContext mapHttpFailure(
+                    val failure = mapHttpFailure(
                         httpCode,
                         ApiErrorPayload("INVALID_RESPONSE", "Backend returned malformed JSON (HTTP $httpCode)."),
                         retryAfterSec
                     )
+                    diagnosticLogStore?.logHttpMetadata(
+                        method = request.method,
+                        path = path,
+                        httpStatus = httpCode,
+                        errorCode = failure.code,
+                        durationMs = elapsed
+                    )
+                    return@withContext failure
                 }
 
                 if (response.isSuccessful && envelope.ok && envelope.data != null) {
+                    diagnosticLogStore?.logHttpMetadata(
+                        method = request.method,
+                        path = path,
+                        httpStatus = httpCode,
+                        errorCode = null,
+                        durationMs = elapsed
+                    )
                     ApiResult.Success(envelope.data, httpCode)
                 } else {
-                    mapHttpFailure(httpCode, envelope.error, retryAfterSec)
+                    val failure = mapHttpFailure(httpCode, envelope.error, retryAfterSec)
+                    diagnosticLogStore?.logHttpMetadata(
+                        method = request.method,
+                        path = path,
+                        httpStatus = httpCode,
+                        errorCode = failure.code,
+                        durationMs = elapsed
+                    )
+                    failure
                 }
             }
         } catch (e: IOException) {
             val elapsed = System.currentTimeMillis() - startMs
-            diagnosticLogStore?.logHttp(
+            diagnosticLogStore?.logHttpMetadata(
                 method = request.method,
                 path = path,
                 httpStatus = null,
-                durationMs = elapsed,
-                requestPayload = requestBodyForLog,
-                responsePayload = null,
-                error = e.message ?: "Network unreachable"
+                errorCode = "NETWORK_IO_ERROR",
+                durationMs = elapsed
             )
             ApiResult.Failure(
                 code = GatewayErrorCode.BACKEND_UNREACHABLE.wireCode,
@@ -327,14 +370,12 @@ class HttpGatewayApiClient(
             )
         } catch (e: Exception) {
             val elapsed = System.currentTimeMillis() - startMs
-            diagnosticLogStore?.logHttp(
+            diagnosticLogStore?.logHttpMetadata(
                 method = request.method,
                 path = path,
                 httpStatus = null,
-                durationMs = elapsed,
-                requestPayload = requestBodyForLog,
-                responsePayload = null,
-                error = e.message ?: "Unexpected API error"
+                errorCode = "UNEXPECTED_API_ERROR",
+                durationMs = elapsed
             )
             ApiResult.Failure(
                 code = GatewayErrorCode.BACKEND_UNREACHABLE.wireCode,
@@ -376,8 +417,105 @@ class HttpGatewayApiClient(
         )
     }
 
+    @kotlinx.serialization.Serializable
+    private data class PlainGatewaySyncRequest(
+        val appVersion: String,
+        val batteryLevel: Int?,
+        val smsPermission: Boolean,
+        val ready: Boolean,
+        val realArmed: Boolean,
+        val simSlot: Int?,
+        val network: String,
+        val reason: String,
+        val claim: Boolean
+    )
+
+    @kotlinx.serialization.Serializable
+    private data class DiagnosticsOnlyGatewaySyncRequest(
+        val appVersion: String,
+        val batteryLevel: Int?,
+        val smsPermission: Boolean,
+        val ready: Boolean,
+        val realArmed: Boolean,
+        val simSlot: Int?,
+        val network: String,
+        val reason: String,
+        val claim: Boolean,
+        val diagnostics: SyncDiagnosticsDto
+    )
+
+    @kotlinx.serialization.Serializable
+    private data class WakeOnlyGatewaySyncRequest(
+        val appVersion: String,
+        val batteryLevel: Int?,
+        val smsPermission: Boolean,
+        val ready: Boolean,
+        val realArmed: Boolean,
+        val simSlot: Int?,
+        val network: String,
+        val reason: String,
+        val claim: Boolean,
+        val wake: SyncWakeEchoDto
+    )
+
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        const val BEGIN_CALL_TIMEOUT_SECONDS = 8L
+
+        /**
+         * Encodes [GatewaySyncRequest] while keeping `explicitNulls = true` for V2.0.3 fields
+         * (`batteryLevel`, `simSlot`) and strictly omitting optional top-level extension keys
+         * (`diagnostics`, `wake`) when they are null, so older strict-schema backends never see
+         * unknown top-level keys on plain syncs or 422 fallback retries.
+         */
+        fun encodeSyncRequestStrict(json: Json, request: GatewaySyncRequest): String {
+            val diag = request.diagnostics
+            val wake = request.wake
+            return when {
+                diag == null && wake == null -> json.encodeToString(
+                    PlainGatewaySyncRequest(
+                        appVersion = request.appVersion,
+                        batteryLevel = request.batteryLevel,
+                        smsPermission = request.smsPermission,
+                        ready = request.ready,
+                        realArmed = request.realArmed,
+                        simSlot = request.simSlot,
+                        network = request.network,
+                        reason = request.reason,
+                        claim = request.claim
+                    )
+                )
+                diag != null && wake == null -> json.encodeToString(
+                    DiagnosticsOnlyGatewaySyncRequest(
+                        appVersion = request.appVersion,
+                        batteryLevel = request.batteryLevel,
+                        smsPermission = request.smsPermission,
+                        ready = request.ready,
+                        realArmed = request.realArmed,
+                        simSlot = request.simSlot,
+                        network = request.network,
+                        reason = request.reason,
+                        claim = request.claim,
+                        diagnostics = diag
+                    )
+                )
+                diag == null && wake != null -> json.encodeToString(
+                    WakeOnlyGatewaySyncRequest(
+                        appVersion = request.appVersion,
+                        batteryLevel = request.batteryLevel,
+                        smsPermission = request.smsPermission,
+                        ready = request.ready,
+                        realArmed = request.realArmed,
+                        simSlot = request.simSlot,
+                        network = request.network,
+                        reason = request.reason,
+                        claim = request.claim,
+                        wake = wake
+                    )
+                )
+                else -> json.encodeToString(request)
+            }
+        }
 
         fun defaultJson(): Json = Json {
             ignoreUnknownKeys = true
